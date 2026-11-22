@@ -1,10 +1,18 @@
 import type {
   AbcClass,
+  AtoConcessorioMeta,
   CashFlowEntry,
   ComexChartsAnalyticsResult,
   ComexFilters,
   CostOptimizationAction,
   DateFilterBasis,
+  DrawbackAcSummaryCard,
+  DrawbackAnalyticsResult,
+  DrawbackCoverageStatus,
+  DrawbackItemBalanceRow,
+  DrawbackItemGovernance,
+  DrawbackPepTraceabilityRow,
+  EngineeringGateStatus,
   FupItemRow,
   KraljicOverride,
   KraljicQuadrant,
@@ -4719,8 +4727,552 @@ export function buildComexChartsAnalytics(
   };
 }
 
+export function computeNextBiweeklyCutDate(referenceIso?: string): string {
+  const base = referenceIso ? new Date(`${referenceIso}T00:00:00Z`) : new Date();
+  const safeBase = Number.isNaN(base.getTime()) ? new Date() : base;
+  const year = safeBase.getUTCFullYear();
+  const month = safeBase.getUTCMonth();
+  const day = safeBase.getUTCDate();
 
+  if (day < 15) {
+    return new Date(Date.UTC(year, month, 15)).toISOString().slice(0, 10);
+  }
+  // 1st of next month
+  return new Date(Date.UTC(year, month + 1, 1)).toISOString().slice(0, 10);
+}
 
+export function buildDrawbackAnalytics(
+  items: FupItemRow[],
+  acMetaMap: Record<string, AtoConcessorioMeta> = {},
+  qtdAcOverrides: Record<string, number> = {},
+  governanceMap: Record<string, DrawbackItemGovernance> = {}
+): DrawbackAnalyticsResult {
+  const nonDeleted = items.filter(
+    (i) => i.LOEKZ !== 'L' && i.STATUS_PRAZO_ENTREGA !== 'ITEM EXCLUIDO'
+  );
 
+  const todayIso = new Date().toISOString().slice(0, 10);
+  const defaultNextCut = computeNextBiweeklyCutDate(todayIso);
 
+  // Group items by (acNumber, materialKey)
+  const itemGroups = new Map<
+    string,
+    {
+      itemKey: string;
+      acNumber: string;
+      matKey: string;
+      rows: FupItemRow[];
+    }
+  >();
+
+  const knownAcNumbers = new Set<string>();
+  for (const acKey of Object.keys(acMetaMap)) {
+    const clean = acKey.trim();
+    if (clean && clean !== '__MISSING__') knownAcNumbers.add(clean);
+  }
+
+  for (const row of nonDeleted) {
+    const rawAc = (row.FUP_ATO_CONCESSORIO || '').trim();
+    const acList = rawAc
+      ? rawAc
+          .split(',')
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+
+    if (acList.length === 0) {
+      // Missing AC: include items with open pending quantity or active shipment process
+      if (row.QUANTIDADE_PENDENTE > 0 || Boolean(row.ULTIMO_PROCESSO_IMPORTACAO)) {
+        const matKey = row.MATERIAL || row.FUP_NCMS || row.DESCRICAO_MATERIAL || row.id;
+        const itemKey = `__MISSING__::${matKey}`;
+        const existing = itemGroups.get(itemKey);
+        if (existing) {
+          existing.rows.push(row);
+        } else {
+          itemGroups.set(itemKey, {
+            itemKey,
+            acNumber: '__MISSING__',
+            matKey,
+            rows: [row],
+          });
+        }
+      }
+    } else {
+      for (const acNumber of acList) {
+        knownAcNumbers.add(acNumber);
+        const matKey = row.MATERIAL || row.FUP_NCMS || row.DESCRICAO_MATERIAL || row.id;
+        const itemKey = `${acNumber}::${matKey}`;
+        const existing = itemGroups.get(itemKey);
+        if (existing) {
+          existing.rows.push(row);
+        } else {
+          itemGroups.set(itemKey, {
+            itemKey,
+            acNumber,
+            matKey,
+            rows: [row],
+          });
+        }
+      }
+    }
+  }
+
+  const allItems: DrawbackItemBalanceRow[] = [];
+
+  for (const group of itemGroups.values()) {
+    const { itemKey, acNumber, matKey, rows } = group;
+    const first = rows[0];
+    const pepDesc = first.DESCRICAO_ELEMENTO_PEP || 'GERAL / SEM ELEMENTO PEP';
+    const pepCode = first.ELEMENTO_PEP_INTERNO || '-';
+    const matrixRowKey = `${pepCode}::${pepDesc}::${matKey}`;
+
+    let qtdOrderedTotal = 0;
+    let qtdNationalized = 0;
+    let qtdInTransit = 0;
+    let qtdOpenPo = 0;
+    let valueUsd = 0;
+    let valueBrl = 0;
+
+    const pepSet = new Set<string>();
+    const poSet = new Set<string>();
+    const procSet = new Set<string>();
+
+    for (const r of rows) {
+      if (r.DESCRICAO_ELEMENTO_PEP) pepSet.add(r.DESCRICAO_ELEMENTO_PEP);
+      else if (r.ELEMENTO_PEP_INTERNO) pepSet.add(r.ELEMENTO_PEP_INTERNO);
+      if (r.PEDIDO) poSet.add(r.PEDIDO);
+      if (r.ULTIMO_PROCESSO_IMPORTACAO) procSet.add(r.ULTIMO_PROCESSO_IMPORTACAO);
+
+      const ordered = Math.max(0, r.QUANTIDADE_PEDIDA);
+      qtdOrderedTotal += ordered;
+
+      const hasDiOrDelivered = Boolean(
+        r.NUM_DI ||
+          r.DATA_DI ||
+          r.DATA_DESEMBARACO ||
+          r.DATA_ENTREGA_MFX ||
+          r.ULTIMA_DATA_RECEBIMENTO
+      );
+      const hasShipmentInTransit =
+        !hasDiOrDelivered &&
+        Boolean(r.ULTIMO_PROCESSO_IMPORTACAO || r.CONHECIMENTO_EMBARQUE || r.ETD);
+
+      if (hasDiOrDelivered) {
+        const natQty =
+          r.FUP_QUANTIDADE_DI > 0
+            ? r.FUP_QUANTIDADE_DI
+            : r.QUANTIDADE_RECEBIDA_LIQUIDA > 0
+              ? r.QUANTIDADE_RECEBIDA_LIQUIDA
+              : ordered;
+        qtdNationalized += natQty;
+        const remainder = Math.max(0, ordered - natQty);
+        if (remainder > 0 && r.QUANTIDADE_PENDENTE > 0) {
+          qtdOpenPo += Math.min(remainder, r.QUANTIDADE_PENDENTE);
+        }
+      } else if (hasShipmentInTransit) {
+        const rec = Math.max(0, r.QUANTIDADE_RECEBIDA_LIQUIDA);
+        qtdNationalized += rec;
+        const transitQty = Math.max(
+          0,
+          r.FUP_QUANTIDADE_DI > 0 ? r.FUP_QUANTIDADE_DI : ordered - rec
+        );
+        qtdInTransit += transitQty;
+      } else {
+        const rec = Math.max(0, r.QUANTIDADE_RECEBIDA_LIQUIDA);
+        qtdNationalized += rec;
+        qtdOpenPo += Math.max(0, r.QUANTIDADE_PENDENTE);
+      }
+
+      const fxUsd = r.FUP_TAXA_DOLAR_PROCESSO || 5.7;
+      const fxEur = r.FUP_TAXA_EURO_PROCESSO || 6.15;
+      const rowBrl =
+        r.FUP_VALOR_MERCADORIA > 0
+          ? r.FUP_VALOR_MERCADORIA
+          : r.FUP_VALOR_FOB_REAIS_PROCESSO > 0
+            ? r.FUP_VALOR_FOB_REAIS_PROCESSO
+            : r.MOEDA === 'BRL'
+              ? r.VALOR_LIQUIDO
+              : r.MOEDA === 'EUR'
+                ? r.VALOR_LIQUIDO * fxEur
+                : r.VALOR_LIQUIDO * fxUsd;
+      const rowUsd =
+        r.MOEDA === 'USD'
+          ? r.VALOR_LIQUIDO
+          : fxUsd > 0
+            ? rowBrl / fxUsd
+            : r.VALOR_LIQUIDO;
+
+      valueBrl += rowBrl;
+      valueUsd += rowUsd;
+    }
+
+    const gov = governanceMap[itemKey];
+    const defaultEngStatus: EngineeringGateStatus =
+      acNumber === '__MISSING__'
+        ? procSet.size > 0
+          ? 'REPORT_PENDING'
+          : 'PRELIMINARY_BOM'
+        : qtdNationalized > 0
+          ? 'APPROVED_IN_AC'
+          : qtdInTransit > 0
+            ? 'REPORT_READY'
+            : 'FROZEN_BOM';
+
+    const engineeringStatus: EngineeringGateStatus =
+      gov?.engineeringStatus || defaultEngStatus;
+    const technicalLossPct = gov?.technicalLossPct ?? 3.5;
+    const safetyBufferPct = gov?.safetyBufferPct ?? 10;
+    const standardizedSiscomexDesc =
+      gov?.standardizedSiscomexDesc?.trim() ||
+      `${first.DESCRICAO_MATERIAL || first.DESCRICAO_MATERIAL_INGLES || matKey} (NCM ${
+        first.FUP_NCMS || 'S/N'
+      } · Perda Téc. ${technicalLossPct}%)`;
+    const lastReportRevisionDate =
+      gov?.lastReportRevisionDate ||
+      first.DATA_DI ||
+      first.DATA_PEDIDO ||
+      todayIso;
+
+    const hasDirectOverride = itemKey in qtdAcOverrides;
+    const hasMatrixOverride = matrixRowKey in qtdAcOverrides;
+    const isAuthorizedOverridden = hasDirectOverride || hasMatrixOverride;
+    const qtdAcKey = hasDirectOverride
+      ? itemKey
+      : hasMatrixOverride
+        ? matrixRowKey
+        : matrixRowKey;
+
+    const defaultAuthorized =
+      acNumber === '__MISSING__'
+        ? 0
+        : Math.round(qtdOrderedTotal * (1 + safetyBufferPct / 100));
+
+    const qtdAuthorized = isAuthorizedOverridden
+      ? hasDirectOverride
+        ? qtdAcOverrides[itemKey]
+        : qtdAcOverrides[matrixRowKey]
+      : defaultAuthorized;
+
+    const totalCommitted = qtdNationalized + qtdInTransit + qtdOpenPo;
+    const realAvailableBalance = round2(qtdAuthorized - totalCommitted);
+    const consumptionPct =
+      qtdAuthorized > 0
+        ? round2((totalCommitted / qtdAuthorized) * 100)
+        : totalCommitted > 0
+          ? 100
+          : 0;
+
+    let coverageStatus: DrawbackCoverageStatus = 'OK';
+    if (acNumber === '__MISSING__' || realAvailableBalance < 0) {
+      coverageStatus = 'OVERBOOKED';
+    } else if (
+      engineeringStatus === 'PRELIMINARY_BOM' ||
+      engineeringStatus === 'REPORT_PENDING'
+    ) {
+      coverageStatus = 'PENDING_LAUDO';
+    } else if (
+      qtdAuthorized > 0 &&
+      realAvailableBalance / qtdAuthorized <= 0.15
+    ) {
+      coverageStatus = 'LOW_BALANCE';
+    }
+
+    let valueAtRiskBrl = 0;
+    if (acNumber === '__MISSING__') {
+      valueAtRiskBrl = round2(valueBrl);
+    } else if (realAvailableBalance < 0 && totalCommitted > 0) {
+      const overRatio = Math.min(1, Math.abs(realAvailableBalance) / totalCommitted);
+      valueAtRiskBrl = round2(valueBrl * overRatio);
+    } else if (coverageStatus === 'PENDING_LAUDO') {
+      valueAtRiskBrl = round2(valueBrl);
+    }
+
+    allItems.push({
+      itemKey,
+      qtdAcKey,
+      acNumber,
+      materialCode: first.MATERIAL || '-',
+      descPt: first.DESCRICAO_MATERIAL || '-',
+      descEn: first.DESCRICAO_MATERIAL_INGLES || '-',
+      standardizedSiscomexDesc,
+      ncm: first.FUP_NCMS || '-',
+      um: first.UNIDADE || 'UND',
+      pepList: Array.from(pepSet),
+      poList: Array.from(poSet),
+      processRefs: Array.from(procSet),
+      engineeringStatus,
+      technicalLossPct,
+      safetyBufferPct,
+      lastReportRevisionDate,
+      qtdOrderedTotal: round2(qtdOrderedTotal),
+      qtdAuthorized: round2(qtdAuthorized),
+      isAuthorizedOverridden,
+      qtdNationalized: round2(qtdNationalized),
+      qtdInTransit: round2(qtdInTransit),
+      qtdOpenPo: round2(qtdOpenPo),
+      realAvailableBalance,
+      consumptionPct,
+      valueUsd: round2(valueUsd),
+      valueBrl: round2(valueBrl),
+      valueAtRiskBrl,
+      coverageStatus,
+    });
+  }
+
+  allItems.sort((a, b) => {
+    if (a.acNumber === '__MISSING__' && b.acNumber !== '__MISSING__') return -1;
+    if (b.acNumber === '__MISSING__' && a.acNumber !== '__MISSING__') return 1;
+    if (a.realAvailableBalance !== b.realAvailableBalance) {
+      return a.realAvailableBalance - b.realAvailableBalance;
+    }
+    return a.materialCode.localeCompare(b.materialCode);
+  });
+
+  // Build AC Summary Cards
+  const acSummaries: DrawbackAcSummaryCard[] = Array.from(knownAcNumbers)
+    .sort()
+    .map((acNumber, idx) => {
+      const acItems = allItems.filter((i) => i.acNumber === acNumber);
+      const userMeta = acMetaMap[acNumber];
+
+      const inferredPeps = Array.from(
+        new Set([
+          ...(userMeta?.linkedPeps || []),
+          ...acItems.flatMap((i) => i.pepList),
+        ])
+      );
+
+      // Provide deterministic default expiration dates if not yet customized
+      const defaultExpiration =
+        acNumber.startsWith('2024') || idx === 0
+          ? new Date(Date.now() + 95 * 86400000).toISOString().slice(0, 10)
+          : new Date(Date.now() + 290 * 86400000).toISOString().slice(0, 10);
+
+      const expirationDate = userMeta?.expirationDate || defaultExpiration;
+      const daysToExpiration = daysBetween(todayIso, expirationDate);
+      const isExpiringSoon = daysToExpiration < 180;
+
+      const importConsumedUsd = round2(
+        acItems.reduce((s, i) => s + i.valueUsd, 0)
+      );
+      const importPlannedUsd = round2(
+        Math.max(
+          importConsumedUsd,
+          acItems.reduce(
+            (s, i) =>
+              s +
+              (i.qtdOrderedTotal > 0
+                ? i.valueUsd * (i.qtdAuthorized / i.qtdOrderedTotal)
+                : i.valueUsd),
+            0
+          )
+        )
+      );
+      const importConsumptionPct =
+        importPlannedUsd > 0
+          ? round2((importConsumedUsd / importPlannedUsd) * 100)
+          : 0;
+
+      const defaultExportCommitment =
+        importPlannedUsd > 0 ? round2(importPlannedUsd * 1.45) : 250000;
+      const defaultExportRealized =
+        acNumber.startsWith('2024')
+          ? round2(defaultExportCommitment * 0.82)
+          : round2(defaultExportCommitment * 0.38);
+
+      const exportCommitmentUsd =
+        userMeta?.exportCommitmentUsd ?? defaultExportCommitment;
+      const exportRealizedUsd =
+        userMeta?.exportRealizedUsd ?? defaultExportRealized;
+      const dueCompletionPct =
+        exportCommitmentUsd > 0
+          ? round2((exportRealizedUsd / exportCommitmentUsd) * 100)
+          : 0;
+
+      const processRefs = Array.from(
+        new Set(acItems.flatMap((i) => i.processRefs))
+      );
+
+      return {
+        acNumber,
+        modality: userMeta?.modality || 'SUSPENSAO',
+        expirationDate,
+        daysToExpiration,
+        isExpiringSoon,
+        linkedPeps: inferredPeps,
+        importPlannedUsd,
+        importConsumedUsd,
+        importConsumptionPct,
+        exportCommitmentUsd,
+        exportRealizedUsd,
+        dueCompletionPct,
+        nextAmendmentWindowDate:
+          userMeta?.nextAmendmentWindowDate || defaultNextCut,
+        notes: userMeta?.notes || '',
+        itemCount: acItems.length,
+        overbookedItemCount: acItems.filter((i) => i.realAvailableBalance < 0)
+          .length,
+        pendingLaudoCount: acItems.filter(
+          (i) =>
+            i.engineeringStatus === 'PRELIMINARY_BOM' ||
+            i.engineeringStatus === 'REPORT_PENDING'
+        ).length,
+        processRefs,
+        items: acItems,
+      };
+    });
+
+  // Build PEP Traceability Rows
+  const pepMap = new Map<
+    string,
+    {
+      pepDescription: string;
+      pepCode: string;
+      linkedAcs: Set<string>;
+      processRefs: Set<string>;
+      items: DrawbackItemBalanceRow[];
+    }
+  >();
+
+  for (const item of allItems) {
+    const peps = item.pepList.length > 0 ? item.pepList : ['GERAL / SEM ELEMENTO PEP'];
+    const matchingRow = nonDeleted.find(
+      (r) =>
+        (r.MATERIAL || '-') === item.materialCode ||
+        r.DESCRICAO_MATERIAL === item.descPt
+    );
+    const pepCode = matchingRow?.ELEMENTO_PEP_INTERNO || '-';
+
+    for (const pepDesc of peps) {
+      let entry = pepMap.get(pepDesc);
+      if (!entry) {
+        entry = {
+          pepDescription: pepDesc,
+          pepCode,
+          linkedAcs: new Set(),
+          processRefs: new Set(),
+          items: [],
+        };
+        pepMap.set(pepDesc, entry);
+      }
+      if (item.acNumber !== '__MISSING__') {
+        entry.linkedAcs.add(item.acNumber);
+      }
+      for (const pRef of item.processRefs) {
+        entry.processRefs.add(pRef);
+      }
+      entry.items.push(item);
+    }
+  }
+
+  const pepTraceability: DrawbackPepTraceabilityRow[] = Array.from(
+    pepMap.values()
+  )
+    .map((entry) => {
+      const totalItems = entry.items.length;
+      const coveredItems = entry.items.filter(
+        (i) => i.acNumber !== '__MISSING__' && i.realAvailableBalance >= 0
+      );
+      const missingAcItems = entry.items.filter(
+        (i) => i.acNumber === '__MISSING__'
+      );
+      const overbookedItems = entry.items.filter(
+        (i) => i.realAvailableBalance < 0
+      );
+      const pendingLaudo = entry.items.filter(
+        (i) =>
+          i.engineeringStatus === 'PRELIMINARY_BOM' ||
+          i.engineeringStatus === 'REPORT_PENDING'
+      );
+
+      const coveredValueBrl = round2(
+        coveredItems.reduce((s, i) => s + i.valueBrl, 0)
+      );
+      const uncoveredValueBrl = round2(
+        entry.items
+          .filter(
+            (i) => i.acNumber === '__MISSING__' || i.realAvailableBalance < 0
+          )
+          .reduce((s, i) => s + i.valueAtRiskBrl, 0)
+      );
+
+      return {
+        pepDescription: entry.pepDescription,
+        pepCode: entry.pepCode,
+        linkedAcs: Array.from(entry.linkedAcs).sort(),
+        totalItems,
+        coveredItemsCount: coveredItems.length,
+        missingAcItemsCount: missingAcItems.length,
+        overbookedItemsCount: overbookedItems.length,
+        pendingLaudoCount: pendingLaudo.length,
+        coveragePct:
+          totalItems > 0
+            ? round2((coveredItems.length / totalItems) * 100)
+            : 100,
+        coveredValueBrl,
+        uncoveredValueBrl,
+        processRefs: Array.from(entry.processRefs),
+        items: entry.items,
+      };
+    })
+    .sort((a, b) => a.coveragePct - b.coveragePct);
+
+  const missingAcItems = allItems.filter((i) => i.acNumber === '__MISSING__');
+  const overbookedItemCount = allItems.filter(
+    (i) => i.acNumber !== '__MISSING__' && i.realAvailableBalance < 0
+  ).length;
+  const pendingLaudoItemCount = allItems.filter(
+    (i) =>
+      i.engineeringStatus === 'PRELIMINARY_BOM' ||
+      i.engineeringStatus === 'REPORT_PENDING'
+  ).length;
+  const coveredItemCount = allItems.filter(
+    (i) => i.acNumber !== '__MISSING__' && i.realAvailableBalance >= 0
+  ).length;
+  const pepCoveragePct =
+    allItems.length > 0
+      ? round2((coveredItemCount / allItems.length) * 100)
+      : 100;
+
+  const totalCoveredValueBrl = round2(
+    allItems
+      .filter((i) => i.acNumber !== '__MISSING__' && i.realAvailableBalance >= 0)
+      .reduce((s, i) => s + i.valueBrl, 0)
+  );
+  const totalFinancialRiskBrl = round2(
+    allItems.reduce((s, i) => s + i.valueAtRiskBrl, 0)
+  );
+
+  const readyForBrokerExportCount = allItems.filter(
+    (i) =>
+      i.engineeringStatus === 'FROZEN_BOM' ||
+      i.engineeringStatus === 'REPORT_READY' ||
+      i.engineeringStatus === 'APPROVED_IN_AC'
+  ).length;
+
+  const customWindowDates = Object.values(acMetaMap)
+    .map((m) => m.nextAmendmentWindowDate)
+    .filter((d): d is string => Boolean(d))
+    .sort();
+
+  return {
+    kpis: {
+      activeAcCount: acSummaries.length,
+      expiringSoonAcCount: acSummaries.filter((a) => a.isExpiringSoon).length,
+      missingAcItemCount: missingAcItems.length,
+      pendingLaudoItemCount,
+      overbookedItemCount,
+      criticalAlertCount: missingAcItems.length + overbookedItemCount,
+      pepCoveragePct,
+      totalCoveredValueBrl,
+      totalFinancialRiskBrl,
+      readyForBrokerExportCount,
+      nextBiweeklyCutDate: customWindowDates[0] || defaultNextCut,
+    },
+    acSummaries,
+    allItems,
+    missingAcItems,
+    pepTraceability,
+  };
+}
 

@@ -1,17 +1,22 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BarChart3,
   Calendar,
   ChevronLeft,
   ChevronRight,
+  CloudCheck,
+  CloudOff,
   CopyCheck,
   Database,
   DollarSign,
+  FileCheck2,
   Grid3x3,
   Layers,
+  LogOut,
   Moon,
   Receipt,
+  RefreshCw,
   RotateCcw,
   Scale,
   Search,
@@ -19,12 +24,15 @@ import {
   Sun,
   Target,
   Upload,
+  UserCheck,
   Users,
   X,
 } from 'lucide-react';
 import type {
+  AtoConcessorioMeta,
   ComexFilters,
   DateFilterBasis,
+  DrawbackItemGovernance,
   FupItemRow,
   KraljicOverride,
   NumerarioOverride,
@@ -35,6 +43,7 @@ import type {
 import { INITIAL_MFX_SEED_DATA } from './data/mfxSeedData';
 import { parseFupWorkbook } from './utils/sapParser';
 import {
+  buildDrawbackAnalytics,
   buildMaterialAnalytics,
   buildNumerarioAnalysis,
   buildShipmentProcesses,
@@ -46,6 +55,7 @@ import {
 import { ExecutivePanel } from './components/ExecutivePanel';
 import { ShipmentsWorkbench } from './components/ShipmentsWorkbench';
 import { OrderStatusMatrix } from './components/OrderStatusMatrix';
+import { DrawbackControlPanel } from './components/DrawbackControlPanel';
 import { PaymentsCashFlow } from './components/PaymentsCashFlow';
 import { PartnerSwotCenter } from './components/PartnerSwotCenter';
 import { SapFupExplorer } from './components/SapFupExplorer';
@@ -55,6 +65,14 @@ import { SimilarItemsPanel } from './components/SimilarItemsPanel';
 import { NumerarioCostsPanel } from './components/NumerarioCostsPanel';
 import { ShipmentWorthinessPanel } from './components/ShipmentWorthinessPanel';
 import { ComexChartsPanel } from './components/ComexChartsPanel';
+import { AUTHORIZED_MFX_USER, LoginScreen } from './components/LoginScreen';
+import {
+  loadUploadedFupRowsFromCloud,
+  loadWorkspaceStateFromCloud,
+  saveUploadedFupRowsToCloud,
+  saveWorkspaceStateToCloud,
+  testConnection,
+} from './services/firebase';
 import { useI18n } from './i18n/I18nContext';
 import { LANGUAGE_OPTIONS } from './i18n/translations';
 import { translateDeliveryStatus } from './i18n/helpers';
@@ -64,6 +82,7 @@ type TabId =
   | 'comexCharts'
   | 'shipments'
   | 'matrix'
+  | 'drawback'
   | 'pqr'
   | 'kraljic'
   | 'similar'
@@ -73,8 +92,16 @@ type TabId =
   | 'partners'
   | 'explorer';
 
+interface AuthSession {
+  username: string;
+  email?: string;
+}
+
+const LS_AUTH_SESSION_KEY = 'mfx_comex_auth_session_v1';
 const LS_OVERRIDES_KEY = 'mfx_comex_shipment_overrides_v1';
 const LS_QTD_AC_KEY = 'mfx_comex_qtd_ac_overrides_v1';
+const LS_AC_META_KEY = 'mfx_comex_ac_meta_v1';
+const LS_DRAWBACK_GOV_KEY = 'mfx_comex_drawback_gov_v1';
 const LS_SWOT_KEY = 'mfx_comex_custom_swots_v1';
 const LS_KRALJIC_KEY = 'mfx_comex_kraljic_overrides_v1';
 const LS_SIMILAR_KEY = 'mfx_comex_similar_decisions_v1';
@@ -121,6 +148,14 @@ const DEFAULT_FILTERS: ComexFilters = {
 
 export default function App() {
   const { lang, setLang, tr, fmt } = useI18n();
+  const [authSession, setAuthSession] = useState<AuthSession | null>(() =>
+    readStorage<AuthSession | null>(LS_AUTH_SESSION_KEY, null)
+  );
+  const [firebaseReady, setFirebaseReady] = useState<boolean>(true);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState<'synced' | 'syncing' | 'offline'>('synced');
+  const [lastSyncedAtIso, setLastSyncedAtIso] = useState<string | null>(null);
+  const cloudHydratedRef = useRef<boolean>(false);
+
   const [activeTab, setActiveTab] = useState<TabId>('monitoring');
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
 
@@ -148,6 +183,12 @@ export default function App() {
   const [qtdAcOverrides, setQtdAcOverrides] = useState<Record<string, number>>(() =>
     readStorage(LS_QTD_AC_KEY, {})
   );
+  const [acMetaMap, setAcMetaMap] = useState<Record<string, AtoConcessorioMeta>>(() =>
+    readStorage(LS_AC_META_KEY, {})
+  );
+  const [drawbackGovMap, setDrawbackGovMap] = useState<Record<string, DrawbackItemGovernance>>(() =>
+    readStorage(LS_DRAWBACK_GOV_KEY, {})
+  );
   const [customSwots, setCustomSwots] = useState<Record<string, SwotData>>(() =>
     readStorage(LS_SWOT_KEY, {})
   );
@@ -174,12 +215,161 @@ export default function App() {
   }, [isDark]);
 
   useEffect(() => {
+    if (authSession) {
+      localStorage.setItem(LS_AUTH_SESSION_KEY, JSON.stringify(authSession));
+    } else {
+      localStorage.removeItem(LS_AUTH_SESSION_KEY);
+    }
+  }, [authSession]);
+
+  useEffect(() => {
+    testConnection().then((ok) => {
+      setFirebaseReady(ok);
+      if (!ok) setCloudSyncStatus('offline');
+    });
+  }, []);
+
+  const pushStateToFirebase = useCallback(async () => {
+    if (!authSession) return;
+    setCloudSyncStatus('syncing');
+    try {
+      const updatedIso = await saveWorkspaceStateToCloud({
+        ownerUsername: authSession.username || AUTHORIZED_MFX_USER,
+        ownerEmail: authSession.email,
+        uploadedSourceLabel: uploadedSourceLabel || undefined,
+        shipmentOverrides,
+        qtdAcOverrides,
+        acMetaMap,
+        drawbackGovMap,
+        customSwots,
+        kraljicOverrides,
+        similarDecisions,
+        numerarioOverrides,
+      });
+      setLastSyncedAtIso(updatedIso);
+      setCloudSyncStatus('synced');
+      setFirebaseReady(true);
+    } catch {
+      setCloudSyncStatus('offline');
+    }
+  }, [
+    authSession,
+    uploadedSourceLabel,
+    shipmentOverrides,
+    qtdAcOverrides,
+    acMetaMap,
+    drawbackGovMap,
+    customSwots,
+    kraljicOverrides,
+    similarDecisions,
+    numerarioOverrides,
+  ]);
+
+  // Initial Cloud Hydration when authenticated
+  useEffect(() => {
+    if (!authSession) {
+      cloudHydratedRef.current = false;
+      return;
+    }
+    let cancelled = false;
+    (async () => {
+      setCloudSyncStatus('syncing');
+      try {
+        const [cloudState, cloudFup] = await Promise.all([
+          loadWorkspaceStateFromCloud(),
+          loadUploadedFupRowsFromCloud(),
+        ]);
+        if (cancelled) return;
+
+        if (cloudState) {
+          if (cloudState.shipmentOverrides) setShipmentOverrides(cloudState.shipmentOverrides);
+          if (cloudState.qtdAcOverrides) setQtdAcOverrides(cloudState.qtdAcOverrides);
+          if (cloudState.acMetaMap) setAcMetaMap(cloudState.acMetaMap);
+          if (cloudState.drawbackGovMap) setDrawbackGovMap(cloudState.drawbackGovMap);
+          if (cloudState.customSwots) setCustomSwots(cloudState.customSwots);
+          if (cloudState.kraljicOverrides) setKraljicOverrides(cloudState.kraljicOverrides);
+          if (cloudState.similarDecisions) setSimilarDecisions(cloudState.similarDecisions);
+          if (cloudState.numerarioOverrides) setNumerarioOverrides(cloudState.numerarioOverrides);
+          if (cloudState.uploadedSourceLabel) setUploadedSourceLabel(cloudState.uploadedSourceLabel);
+          setLastSyncedAtIso(cloudState.updatedAtIso || null);
+        }
+
+        if (cloudFup && cloudFup.rows.length > 0) {
+          setRawItems(cloudFup.rows);
+          setUploadedSourceLabel(cloudFup.sourceLabel);
+        }
+
+        cloudHydratedRef.current = true;
+
+        if (!cloudState) {
+          const updatedIso = await saveWorkspaceStateToCloud({
+            ownerUsername: authSession.username || AUTHORIZED_MFX_USER,
+            ownerEmail: authSession.email,
+            uploadedSourceLabel: uploadedSourceLabel || undefined,
+            shipmentOverrides,
+            qtdAcOverrides,
+            acMetaMap,
+            drawbackGovMap,
+            customSwots,
+            kraljicOverrides,
+            similarDecisions,
+            numerarioOverrides,
+          });
+          if (!cancelled) setLastSyncedAtIso(updatedIso);
+        }
+
+        if (!cancelled) {
+          setCloudSyncStatus('synced');
+          setFirebaseReady(true);
+        }
+      } catch {
+        cloudHydratedRef.current = true;
+        if (!cancelled) setCloudSyncStatus('offline');
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [authSession]);
+
+  // Automatic debounced sync to Firebase on any workspace state change
+  useEffect(() => {
+    if (!authSession || !cloudHydratedRef.current) return;
+    const timer = window.setTimeout(() => {
+      void pushStateToFirebase();
+    }, 650);
+    return () => window.clearTimeout(timer);
+  }, [
+    authSession,
+    shipmentOverrides,
+    qtdAcOverrides,
+    acMetaMap,
+    drawbackGovMap,
+    customSwots,
+    kraljicOverrides,
+    similarDecisions,
+    numerarioOverrides,
+    uploadedSourceLabel,
+    pushStateToFirebase,
+  ]);
+
+  useEffect(() => {
     localStorage.setItem(LS_OVERRIDES_KEY, JSON.stringify(shipmentOverrides));
   }, [shipmentOverrides]);
 
   useEffect(() => {
     localStorage.setItem(LS_QTD_AC_KEY, JSON.stringify(qtdAcOverrides));
   }, [qtdAcOverrides]);
+
+  useEffect(() => {
+    localStorage.setItem(LS_AC_META_KEY, JSON.stringify(acMetaMap));
+  }, [acMetaMap]);
+
+  useEffect(() => {
+    localStorage.setItem(LS_DRAWBACK_GOV_KEY, JSON.stringify(drawbackGovMap));
+  }, [drawbackGovMap]);
 
   useEffect(() => {
     localStorage.setItem(LS_SWOT_KEY, JSON.stringify(customSwots));
@@ -284,13 +474,21 @@ export default function App() {
         setUploadError(fmt(tr.app.uploadNoRows, { sheetName, fileName: file.name }));
         return;
       }
+      const nextLabel = `${file.name} (${sheetName})`;
       setRawItems(items);
       setFilters(DEFAULT_FILTERS);
       setSelectedProcessRef(null);
-      setUploadedSourceLabel(`${file.name} (${sheetName})`);
+      setUploadedSourceLabel(nextLabel);
       setUploadBanner(
         fmt(tr.app.uploadSuccess, { count: items.length, fileName: file.name, sheetName })
       );
+      setCloudSyncStatus('syncing');
+      try {
+        await saveUploadedFupRowsToCloud(items, nextLabel);
+        setCloudSyncStatus('synced');
+      } catch {
+        setCloudSyncStatus('offline');
+      }
     } catch (err) {
       setUploadError(err instanceof Error ? err.message : tr.app.uploadErrorFallback);
     }
@@ -305,6 +503,14 @@ export default function App() {
 
   const handleUpdateQtdAc = (key: string, value: number) => {
     setQtdAcOverrides((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleSaveAcMeta = (acNumber: string, meta: AtoConcessorioMeta) => {
+    setAcMetaMap((prev) => ({ ...prev, [acNumber]: meta }));
+  };
+
+  const handleSaveDrawbackGov = (itemKey: string, gov: DrawbackItemGovernance) => {
+    setDrawbackGovMap((prev) => ({ ...prev, [itemKey]: gov }));
   };
 
   const handleUpdateSwot = (partnerId: string, next: SwotData) => {
@@ -364,6 +570,16 @@ export default function App() {
     [filteredItems]
   );
 
+  const drawbackAlertCount = useMemo(() => {
+    const res = buildDrawbackAnalytics(
+      filteredItems,
+      acMetaMap,
+      qtdAcOverrides,
+      drawbackGovMap
+    );
+    return res.kpis.criticalAlertCount;
+  }, [filteredItems, acMetaMap, qtdAcOverrides, drawbackGovMap]);
+
   const similarGroupCount = useMemo(() => {
     const matAnalytics = buildMaterialAnalytics(filteredItems, kraljicOverrides);
     return detectSimilarMaterials(matAnalytics.materials, similarDecisions, 55).totalGroups;
@@ -407,6 +623,12 @@ export default function App() {
       id: 'matrix',
       label: tr.nav.matrix,
       icon: Grid3x3,
+    },
+    {
+      id: 'drawback',
+      label: tr.nav.drawback,
+      icon: FileCheck2,
+      badge: drawbackAlertCount,
     },
     {
       id: 'pqr',
@@ -456,6 +678,19 @@ export default function App() {
   ];
 
   const activeNav = navItems.find((n) => n.id === activeTab) || navItems[0];
+
+  if (!authSession) {
+    return (
+      <LoginScreen
+        onLoginSuccess={(username, email) => {
+          setAuthSession({ username, email });
+        }}
+        isDark={isDark}
+        onToggleTheme={() => setIsDark((d) => !d)}
+        firebaseReady={firebaseReady}
+      />
+    );
+  }
 
   return (
     <div className="min-h-screen flex bg-slate-50 text-slate-900 dark:bg-slate-950 dark:text-slate-100">
@@ -548,7 +783,52 @@ export default function App() {
               </span>
             </div>
 
-            <div className="flex items-center gap-2 shrink-0">
+            <div className="flex flex-wrap items-center gap-2 shrink-0">
+              {/* Firebase Cloud Sync Badge & Manual Sync Button */}
+              <div
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border text-[11px] font-semibold whitespace-nowrap ${
+                  cloudSyncStatus === 'synced'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300'
+                    : cloudSyncStatus === 'syncing'
+                      ? 'border-cyan-500/30 bg-cyan-500/10 text-cyan-700 dark:text-cyan-300'
+                      : 'border-amber-500/30 bg-amber-500/10 text-amber-700 dark:text-amber-300'
+                }`}
+                title={
+                  lastSyncedAtIso
+                    ? `${tr.auth.cloudSyncedBadge} (${lastSyncedAtIso})`
+                    : tr.auth.cloudSyncedBadge
+                }
+              >
+                {cloudSyncStatus === 'synced' ? (
+                  <CloudCheck className="w-3.5 h-3.5 shrink-0" />
+                ) : cloudSyncStatus === 'syncing' ? (
+                  <RefreshCw className="w-3.5 h-3.5 shrink-0 animate-spin" />
+                ) : (
+                  <CloudOff className="w-3.5 h-3.5 shrink-0" />
+                )}
+                <span>
+                  {cloudSyncStatus === 'synced'
+                    ? tr.auth.cloudSyncedBadge
+                    : cloudSyncStatus === 'syncing'
+                      ? tr.auth.cloudSyncingBadge
+                      : tr.auth.cloudOfflineBadge}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => void pushStateToFirebase()}
+                  title={tr.auth.saveCloudBtn}
+                  className="ml-1 px-1.5 py-0.5 rounded bg-white/60 dark:bg-slate-900/60 hover:bg-white dark:hover:bg-slate-800 text-[10px] font-bold transition-colors cursor-pointer"
+                >
+                  {tr.auth.saveCloudBtn}
+                </button>
+              </div>
+
+              {/* Operator Badge */}
+              <div className="hidden md:inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-100 dark:bg-slate-800/80 text-[11px] font-medium text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                <UserCheck className="w-3.5 h-3.5 text-cyan-600 dark:text-cyan-400 shrink-0" />
+                <span>{fmt(tr.auth.loggedAs, { user: authSession.username })}</span>
+              </div>
+
               <div
                 role="group"
                 aria-label={tr.app.languageGroupLabel}
@@ -604,6 +884,17 @@ export default function App() {
                 className="p-2 rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
               >
                 {isDark ? <Sun className="w-4 h-4" /> : <Moon className="w-4 h-4" />}
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setAuthSession(null)}
+                aria-label={tr.auth.logoutBtn}
+                title={tr.auth.logoutBtn}
+                className="inline-flex items-center gap-1.5 px-2.5 py-2 text-xs font-semibold rounded-lg border border-rose-500/30 bg-rose-500/10 text-rose-700 dark:text-rose-300 hover:bg-rose-500/20 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <LogOut className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">{tr.auth.logoutBtn}</span>
               </button>
             </div>
           </div>
@@ -875,6 +1166,22 @@ export default function App() {
               overrides={shipmentOverrides}
               qtdAcOverrides={qtdAcOverrides}
               onUpdateQtdAc={handleUpdateQtdAc}
+            />
+          )}
+
+          {activeTab === 'drawback' && (
+            <DrawbackControlPanel
+              items={filteredItems}
+              acMetaMap={acMetaMap}
+              qtdAcOverrides={qtdAcOverrides}
+              governanceMap={drawbackGovMap}
+              onSaveAcMeta={handleSaveAcMeta}
+              onUpdateQtdAc={handleUpdateQtdAc}
+              onSaveGovernance={handleSaveDrawbackGov}
+              onSelectProcess={(ref) => {
+                setSelectedProcessRef(ref);
+                setActiveTab('shipments');
+              }}
             />
           )}
 

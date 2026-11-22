@@ -1,0 +1,186 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 64 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isVerifiedGoogleAdmin() {
+      return request.auth != null
+        && request.auth.token.email == 'luizmugnai.comex@gmail.com'
+        && request.auth.token.email_verified == true;
+    }
+
+    function isAuthorizedOperatorData(data) {
+      return (data.ownerUsername is string && data.ownerUsername == 'luiz.mugnai')
+        || isVerifiedGoogleAdmin();
+    }
+
+    function isValidComexWorkspaceState(data, workspaceId) {
+      return data.keys().hasAll([
+          'workspaceId',
+          'ownerUsername',
+          'shipmentOverrides',
+          'qtdAcOverrides',
+          'acMetaMap',
+          'drawbackGovMap',
+          'customSwots',
+          'kraljicOverrides',
+          'similarDecisions',
+          'numerarioOverrides',
+          'updatedAtIso'
+        ])
+        && data.keys().hasOnly([
+          'workspaceId',
+          'ownerUsername',
+          'ownerEmail',
+          'uploadedSourceLabel',
+          'shipmentOverrides',
+          'qtdAcOverrides',
+          'acMetaMap',
+          'drawbackGovMap',
+          'customSwots',
+          'kraljicOverrides',
+          'similarDecisions',
+          'numerarioOverrides',
+          'updatedAtIso'
+        ])
+        && data.workspaceId is string
+        && data.workspaceId == workspaceId
+        && isAuthorizedOperatorData(data)
+        && (!('ownerEmail' in data) || (data.ownerEmail is string && data.ownerEmail.size() <= 128))
+        && (!('uploadedSourceLabel' in data) || (data.uploadedSourceLabel is string && data.uploadedSourceLabel.size() <= 200))
+        && data.shipmentOverrides is map
+        && data.qtdAcOverrides is map
+        && data.acMetaMap is map
+        && data.drawbackGovMap is map
+        && data.customSwots is map
+        && data.kraljicOverrides is map
+        && data.similarDecisions is map
+        && data.numerarioOverrides is map
+        && data.updatedAtIso is string
+        && data.updatedAtIso.size() >= 10
+        && data.updatedAtIso.size() <= 40;
+    }
+
+    function isValidComexFupBatch(data, workspaceId, batchId) {
+      return data.keys().hasAll([
+          'batchId',
+          'workspaceId',
+          'batchIndex',
+          'totalBatches',
+          'sourceLabel',
+          'rows',
+          'updatedAtIso'
+        ])
+        && data.keys().hasOnly([
+          'batchId',
+          'workspaceId',
+          'batchIndex',
+          'totalBatches',
+          'sourceLabel',
+          'rows',
+          'updatedAtIso'
+        ])
+        && data.batchId is string
+        && data.batchId == batchId
+        && data.workspaceId is string
+        && data.workspaceId == workspaceId
+        && data.batchIndex is int
+        && data.batchIndex >= 0
+        && data.batchIndex < 100
+        && data.totalBatches is int
+        && data.totalBatches >= 1
+        && data.totalBatches <= 100
+        && data.sourceLabel is string
+        && data.sourceLabel.size() >= 1
+        && data.sourceLabel.size() <= 200
+        && data.rows is list
+        && data.rows.size() <= 150
+        && (data.rows.size() == 0 || data.rows[0] is map)
+        && data.updatedAtIso is string
+        && data.updatedAtIso.size() >= 10
+        && data.updatedAtIso.size() <= 40;
+    }
+
+    // Connection test probe used by getDocFromServer(doc(db, 'test', 'connection'))
+    match /test/connection {
+      allow get: if true;
+      allow list, create, update, delete: if false;
+    }
+
+    // Primary MFX Comex Workspace State Document
+    match /comex_workspaces/{workspaceId} {
+      allow get: if isValidId(workspaceId) && workspaceId == 'mfx_default';
+      allow list: if false;
+      allow create: if isValidId(workspaceId)
+        && workspaceId == 'mfx_default'
+        && isValidComexWorkspaceState(incoming(), workspaceId);
+      allow update: if isValidId(workspaceId)
+        && workspaceId == 'mfx_default'
+        && isValidComexWorkspaceState(incoming(), workspaceId)
+        && incoming().workspaceId == existing().workspaceId
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'ownerUsername',
+          'ownerEmail',
+          'uploadedSourceLabel',
+          'shipmentOverrides',
+          'qtdAcOverrides',
+          'acMetaMap',
+          'drawbackGovMap',
+          'customSwots',
+          'kraljicOverrides',
+          'similarDecisions',
+          'numerarioOverrides',
+          'updatedAtIso'
+        ]);
+      allow delete: if false;
+
+      // Chunked Uploaded FUP COMEX.xlsx Batches
+      match /fup_batches/{batchId} {
+        allow get: if isValidId(workspaceId)
+          && workspaceId == 'mfx_default'
+          && isValidId(batchId);
+        allow list: if workspaceId == 'mfx_default'
+          && existing().workspaceId == 'mfx_default';
+        allow create: if isValidId(workspaceId)
+          && workspaceId == 'mfx_default'
+          && isValidId(batchId)
+          && isValidComexFupBatch(incoming(), workspaceId, batchId)
+          && exists(/databases/$(database)/documents/comex_workspaces/$(workspaceId));
+        allow update: if isValidId(workspaceId)
+          && workspaceId == 'mfx_default'
+          && isValidId(batchId)
+          && isValidComexFupBatch(incoming(), workspaceId, batchId)
+          && incoming().workspaceId == existing().workspaceId
+          && incoming().batchId == existing().batchId
+          && incoming().diff(existing()).affectedKeys().hasOnly([
+            'batchIndex',
+            'totalBatches',
+            'sourceLabel',
+            'rows',
+            'updatedAtIso'
+          ])
+          && exists(/databases/$(database)/documents/comex_workspaces/$(workspaceId));
+        allow delete: if isValidId(workspaceId)
+          && workspaceId == 'mfx_default'
+          && isValidId(batchId)
+          && exists(/databases/$(database)/documents/comex_workspaces/$(workspaceId));
+      }
+    }
+  }
+}

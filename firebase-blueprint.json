@@ -1,0 +1,153 @@
+{
+  "entities": {
+    "ComexWorkspaceState": {
+      "title": "ComexWorkspaceState",
+      "description": "Persisted MFX Comex Control & Monitoring workspace state for authorized Comex operators.",
+      "type": "object",
+      "properties": {
+        "workspaceId": {
+          "type": "string",
+          "description": "Workspace document identifier (e.g. mfx_default)",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUsername": {
+          "type": "string",
+          "description": "MFX operator username who last updated the workspace (e.g. luiz.mugnai)",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "ownerEmail": {
+          "type": "string",
+          "description": "Optional linked Firebase Auth email",
+          "maxLength": 128
+        },
+        "uploadedSourceLabel": {
+          "type": "string",
+          "description": "Active dataset source label (e.g. FUP COMEX.xlsx)",
+          "maxLength": 200
+        },
+        "shipmentOverrides": {
+          "type": "object",
+          "description": "Operational overrides per MFX process reference"
+        },
+        "qtdAcOverrides": {
+          "type": "object",
+          "description": "Authorized QTD AC overrides per item or matrix key"
+        },
+        "acMetaMap": {
+          "type": "object",
+          "description": "Ato Concessorio metadata map"
+        },
+        "drawbackGovMap": {
+          "type": "object",
+          "description": "Drawback item engineering governance map"
+        },
+        "customSwots": {
+          "type": "object",
+          "description": "Custom 360 SWOT board notes per partner"
+        },
+        "kraljicOverrides": {
+          "type": "object",
+          "description": "Kraljic Matrix manual quadrant classifications"
+        },
+        "similarDecisions": {
+          "type": "object",
+          "description": "Similar item duplicate verification decisions"
+        },
+        "numerarioOverrides": {
+          "type": "object",
+          "description": "Numerario rate simulation and finance status overrides"
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of last save",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "workspaceId",
+        "ownerUsername",
+        "shipmentOverrides",
+        "qtdAcOverrides",
+        "acMetaMap",
+        "drawbackGovMap",
+        "customSwots",
+        "kraljicOverrides",
+        "similarDecisions",
+        "numerarioOverrides",
+        "updatedAtIso"
+      ]
+    },
+    "ComexFupBatch": {
+      "title": "ComexFupBatch",
+      "description": "Chunked batch of uploaded SAP FUP Item Rows persisted in Firestore to stay well within 1MB document limits.",
+      "type": "object",
+      "properties": {
+        "batchId": {
+          "type": "string",
+          "description": "Batch document identifier (e.g. batch_0)",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "workspaceId": {
+          "type": "string",
+          "description": "Parent workspace ID",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "batchIndex": {
+          "type": "number",
+          "description": "Zero-based index of this batch"
+        },
+        "totalBatches": {
+          "type": "number",
+          "description": "Total number of batches in the uploaded dataset"
+        },
+        "sourceLabel": {
+          "type": "string",
+          "description": "Uploaded file and sheet label",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "rows": {
+          "type": "array",
+          "description": "Bounded chunk of normalized FupItemRow objects (max 150 rows per chunk)"
+        },
+        "updatedAtIso": {
+          "type": "string",
+          "description": "ISO timestamp of batch upload",
+          "minLength": 10,
+          "maxLength": 40
+        }
+      },
+      "required": [
+        "batchId",
+        "workspaceId",
+        "batchIndex",
+        "totalBatches",
+        "sourceLabel",
+        "rows",
+        "updatedAtIso"
+      ]
+    }
+  },
+  "firestore": {
+    "/comex_workspaces/{workspaceId}": {
+      "schema": {
+        "$ref": "#/entities/ComexWorkspaceState"
+      },
+      "description": "Stores the MFX Comex operational overrides, Ato Concessorio metadata, Drawback governance, Kraljic/SWOT/Numerario states."
+    },
+    "/comex_workspaces/{workspaceId}/fup_batches/{batchId}": {
+      "schema": {
+        "$ref": "#/entities/ComexFupBatch"
+      },
+      "description": "Stores chunked batches of uploaded SAP FUP COMEX.xlsx rows for the workspace."
+    }
+  }
+}

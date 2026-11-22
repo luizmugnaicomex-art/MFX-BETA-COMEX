@@ -9,6 +9,7 @@ import {
 } from './sapParser';
 import {
   buildCashFlowData,
+  buildDrawbackAnalytics,
   buildMaterialAnalytics,
   buildNumerarioAnalysis,
   buildOrderStatusMatrix,
@@ -869,6 +870,80 @@ test('buildOrderStatusMatrix populates poNumbers, blAwb, and nfDocnum (from Col 
   assert.equal(byEtaMatrix.columns[1].blAwb, '05758486993');
   assert.equal(byEtaMatrix.columns[1].nfDocnum, '0000039644');
 });
+
+test('buildDrawbackAnalytics computes AC summaries, real available balance (Authorized - Nationalized - InTransit - OpenPO), quality gates, and PEP traceability', () => {
+  const active = filterFupItems(INITIAL_MFX_SEED_DATA, BASE_FILTERS);
+  const analytics = buildDrawbackAnalytics(active, {}, {}, {});
+
+  // Baseline MFX seed data has 2 active ACs (20240024150 and 20260037400) + 3 uncovered items (__MISSING__)
+  assert.equal(analytics.kpis.activeAcCount, 2);
+  assert.equal(analytics.kpis.expiringSoonAcCount, 1); // AC 20240024150 expires in < 180 days
+  assert.equal(analytics.kpis.missingAcItemCount, 3);
+  assert.equal(analytics.kpis.overbookedItemCount, 0);
+  assert.equal(analytics.kpis.criticalAlertCount, 3);
+
+  const ac2026 = analytics.acSummaries.find((c) => c.acNumber === '20260037400');
+  assert.ok(ac2026);
+  assert.equal(ac2026.itemCount, 3);
+
+  // Verify realAvailableBalance = qtdAuthorized - (qtdNationalized + qtdInTransit + qtdOpenPo)
+  for (const row of analytics.allItems) {
+    const expectedBalance = Number(
+      (
+        row.qtdAuthorized -
+        (row.qtdNationalized + row.qtdInTransit + row.qtdOpenPo)
+      ).toFixed(2)
+    );
+    assert.equal(row.realAvailableBalance, expectedBalance);
+  }
+
+  // Test inline override of qtdAcOverrides + engineering governance gate update
+  const aramidRow = analytics.allItems.find((r) => r.materialCode === '20008812');
+  assert.ok(aramidRow);
+
+  const updatedAnalytics = buildDrawbackAnalytics(
+    active,
+    {
+      '20260037400': {
+        acNumber: '20260037400',
+        modality: 'SUSPENSAO',
+        expirationDate: '2027-08-30',
+        linkedPeps: ['PETROBRAS LOTE 2 - RO300-P3'],
+        exportCommitmentUsd: 900000,
+        exportRealizedUsd: 450000,
+        nextAmendmentWindowDate: '2026-04-15',
+      },
+    },
+    {
+      [aramidRow.qtdAcKey]: 1000, // Force overbooked on 2400 KG aramid yarn (2400 > 1000 -> -1400 real balance)
+    },
+    {
+      [aramidRow.itemKey]: {
+        itemKey: aramidRow.itemKey,
+        engineeringStatus: 'REPORT_PENDING',
+        technicalLossPct: 4.5,
+        safetyBufferPct: 12,
+        standardizedSiscomexDesc: 'NCM 54021100 - FIO ARAMIDA KEVLAR PADRAO SISCOMEX',
+      },
+    }
+  );
+
+  const updatedAramid = updatedAnalytics.allItems.find((r) => r.materialCode === '20008812');
+  assert.ok(updatedAramid);
+  assert.equal(updatedAramid.qtdAuthorized, 1000);
+  assert.equal(updatedAramid.realAvailableBalance, -1400);
+  assert.equal(updatedAramid.coverageStatus, 'OVERBOOKED');
+  assert.equal(updatedAramid.engineeringStatus, 'REPORT_PENDING');
+  assert.equal(updatedAramid.technicalLossPct, 4.5);
+  assert.equal(
+    updatedAramid.standardizedSiscomexDesc,
+    'NCM 54021100 - FIO ARAMIDA KEVLAR PADRAO SISCOMEX'
+  );
+  assert.equal(updatedAnalytics.kpis.overbookedItemCount, 1);
+  assert.equal(updatedAnalytics.kpis.criticalAlertCount, 4);
+  assert.ok(updatedAnalytics.pepTraceability.length >= 4);
+});
+
 
 
 

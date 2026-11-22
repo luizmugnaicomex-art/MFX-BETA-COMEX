@@ -3,6 +3,7 @@ import jsPDF from 'jspdf';
 import autoTable from 'jspdf-autotable';
 import type {
   CashFlowEntry,
+  DrawbackAnalyticsResult,
   MaterialProcurementItem,
   NumerarioAnalysisResult,
   OrderStatusMatrixData,
@@ -607,6 +608,64 @@ export function exportWorthinessPdf(analysis: ShipmentWorthinessAnalysisResult):
   doc.save('MFX_Shipment_Worthiness_Director_Audit.pdf');
 }
 
+export function exportDrawbackBrokerPackage(
+  analytics: DrawbackAnalyticsResult
+): void {
+  const readyItems = analytics.allItems.filter(
+    (i) =>
+      i.engineeringStatus === 'FROZEN_BOM' ||
+      i.engineeringStatus === 'REPORT_READY' ||
+      i.engineeringStatus === 'APPROVED_IN_AC'
+  );
 
+  const itemsRows = readyItems.map((item) => ({
+    'Ato Concessório':
+      item.acNumber === '__MISSING__' ? 'SEM AC (VINCULAR)' : item.acNumber,
+    'Cód. Material SAP': item.materialCode,
+    'Descrição SAP (PT)': item.descPt,
+    'Descrição Padronizada Siscomex (Laudo)': item.standardizedSiscomexDesc,
+    NCM: item.ncm,
+    UM: item.um,
+    'Status Gate Engenharia': item.engineeringStatus,
+    '% Perda Técnica Laudo': item.technicalLossPct,
+    '% Margem Segurança AC': item.safetyBufferPct,
+    'Qtd. Autorizada AC': item.qtdAuthorized,
+    'Qtd. Nacionalizada (DI/Duimp)': item.qtdNationalized,
+    'Qtd. Em Trânsito': item.qtdInTransit,
+    'Qtd. PO Aberta': item.qtdOpenPo,
+    'Saldo Real Disponível': item.realAvailableBalance,
+    'Status Cobertura': item.coverageStatus,
+    'Valor Estimado (USD)': item.valueUsd,
+    'Valor Estimado (BRL)': item.valueBrl,
+    'Projetos PEP': item.pepList.join(' / '),
+    'Pedidos (POs)': item.poList.join(', '),
+    'Processos MFX': item.processRefs.join(', '),
+  }));
 
+  const acRows = analytics.acSummaries.map((ac) => ({
+    'Ato Concessório': ac.acNumber,
+    Modalidade: ac.modality,
+    Vencimento: formatDateBr(ac.expirationDate),
+    'Dias p/ Vencimento': ac.daysToExpiration,
+    'Importação Prevista (USD)': ac.importPlannedUsd,
+    'Importação Consumida (USD)': ac.importConsumedUsd,
+    '% Consumo Importação': ac.importConsumptionPct,
+    'Compromisso Exportação (USD)': ac.exportCommitmentUsd,
+    'Exportação Comprovada DUE (USD)': ac.exportRealizedUsd,
+    '% Comprovação DUE': ac.dueCompletionPct,
+    'Próxima Janela Aditivo': formatDateBr(ac.nextAmendmentWindowDate),
+    'Projetos PEP Vinculados': ac.linkedPeps.join(' / '),
+    Observações: ac.notes,
+  }));
 
+  const wb = XLSX.utils.book_new();
+  const wsItems = XLSX.utils.json_to_sheet(
+    itemsRows.length > 0
+      ? itemsRows
+      : [{ Aviso: 'Nenhum item com BOM Congelada / Laudo Pronto.' }]
+  );
+  const wsAcs = XLSX.utils.json_to_sheet(acRows);
+  XLSX.utils.book_append_sheet(wb, wsItems, 'Pacote Despachante (Laudos)');
+  XLSX.utils.book_append_sheet(wb, wsAcs, 'Resumo Atos Concessorios');
+  XLSX.writeFile(wb, 'MFX_Pacote_Drawback_Despachante.xlsx');
+}

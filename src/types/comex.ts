@@ -1053,5 +1053,124 @@ export interface ComexChartsAnalyticsResult {
   }>;
 }
 
+export type EngineeringGateStatus =
+  | 'PRELIMINARY_BOM'
+  | 'FROZEN_BOM'
+  | 'REPORT_PENDING'
+  | 'REPORT_READY'
+  | 'APPROVED_IN_AC';
 
+export type DrawbackCoverageStatus =
+  | 'OK'
+  | 'LOW_BALANCE'
+  | 'OVERBOOKED'
+  | 'PENDING_LAUDO';
 
+export interface AtoConcessorioMeta {
+  acNumber: string;
+  modality: 'SUSPENSAO' | 'ISENCAO';
+  expirationDate: string;
+  linkedPeps: string[];
+  exportCommitmentUsd: number;
+  exportRealizedUsd: number;
+  nextAmendmentWindowDate?: string;
+  notes?: string;
+}
+
+export interface DrawbackItemGovernance {
+  itemKey: string;
+  engineeringStatus: EngineeringGateStatus;
+  technicalLossPct: number;
+  safetyBufferPct: number;
+  standardizedSiscomexDesc?: string;
+  lastReportRevisionDate?: string;
+}
+
+export interface DrawbackItemBalanceRow {
+  itemKey: string;
+  qtdAcKey: string;
+  acNumber: string;
+  materialCode: string;
+  descPt: string;
+  descEn: string;
+  standardizedSiscomexDesc: string;
+  ncm: string;
+  um: string;
+  pepList: string[];
+  poList: string[];
+  processRefs: string[];
+  engineeringStatus: EngineeringGateStatus;
+  technicalLossPct: number;
+  safetyBufferPct: number;
+  lastReportRevisionDate: string;
+  qtdOrderedTotal: number;
+  qtdAuthorized: number;
+  isAuthorizedOverridden: boolean;
+  qtdNationalized: number;
+  qtdInTransit: number;
+  qtdOpenPo: number;
+  realAvailableBalance: number;
+  consumptionPct: number;
+  valueUsd: number;
+  valueBrl: number;
+  valueAtRiskBrl: number;
+  coverageStatus: DrawbackCoverageStatus;
+}
+
+export interface DrawbackAcSummaryCard {
+  acNumber: string;
+  modality: 'SUSPENSAO' | 'ISENCAO';
+  expirationDate: string;
+  daysToExpiration: number;
+  isExpiringSoon: boolean;
+  linkedPeps: string[];
+  importPlannedUsd: number;
+  importConsumedUsd: number;
+  importConsumptionPct: number;
+  exportCommitmentUsd: number;
+  exportRealizedUsd: number;
+  dueCompletionPct: number;
+  nextAmendmentWindowDate: string;
+  notes: string;
+  itemCount: number;
+  overbookedItemCount: number;
+  pendingLaudoCount: number;
+  processRefs: string[];
+  items: DrawbackItemBalanceRow[];
+}
+
+export interface DrawbackPepTraceabilityRow {
+  pepDescription: string;
+  pepCode: string;
+  linkedAcs: string[];
+  totalItems: number;
+  coveredItemsCount: number;
+  missingAcItemsCount: number;
+  overbookedItemsCount: number;
+  pendingLaudoCount: number;
+  coveragePct: number;
+  coveredValueBrl: number;
+  uncoveredValueBrl: number;
+  processRefs: string[];
+  items: DrawbackItemBalanceRow[];
+}
+
+export interface DrawbackAnalyticsResult {
+  kpis: {
+    activeAcCount: number;
+    expiringSoonAcCount: number;
+    missingAcItemCount: number;
+    pendingLaudoItemCount: number;
+    overbookedItemCount: number;
+    criticalAlertCount: number;
+    pepCoveragePct: number;
+    totalCoveredValueBrl: number;
+    totalFinancialRiskBrl: number;
+    readyForBrokerExportCount: number;
+    nextBiweeklyCutDate: string;
+  };
+  acSummaries: DrawbackAcSummaryCard[];
+  allItems: DrawbackItemBalanceRow[];
+  missingAcItems: DrawbackItemBalanceRow[];
+  pepTraceability: DrawbackPepTraceabilityRow[];
+}
