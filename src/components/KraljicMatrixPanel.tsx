@@ -238,16 +238,16 @@ export const KraljicMatrixPanel: React.FC<KraljicMatrixPanelProps> = ({
                     if (!active || !payload?.length) return null;
                     const pt = payload[0].payload as (typeof scatterPoints)[number];
                     return (
-                      <div className="rounded-lg border border-slate-700 bg-slate-900 p-3 text-xs text-slate-100 shadow-lg space-y-1 max-w-xs">
-                        <div className="font-mono font-bold text-cyan-300">{pt.materialCode}</div>
+                      <div className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white/95 dark:bg-slate-900/95 backdrop-blur-md p-3 text-xs text-slate-900 dark:text-slate-100 shadow-xl space-y-1 max-w-xs">
+                        <div className="font-mono font-bold text-cyan-600 dark:text-cyan-300">{pt.materialCode}</div>
                         <div className="font-medium">{pt.descShort}</div>
-                        <div className="text-slate-300">
+                        <div className="text-slate-600 dark:text-slate-300">
                           {tr.kraljic.tooltipQuadrant} <strong>{tr.kraljic.quadrants[pt.quadrant].label}</strong>
                         </div>
                         <div className="font-mono tabular-nums">
                           {fmt(tr.kraljic.tooltipSpend, { val: formatCurrency(pt.spendBrl, 'BRL'), pos: pt.poCount })}
                         </div>
-                        <div className="font-mono tabular-nums text-slate-300">
+                        <div className="font-mono tabular-nums text-slate-600 dark:text-slate-300">
                           {fmt(tr.kraljic.tooltipScores, { impact: pt.profitImpact, risk: pt.supplyRisk })}
                         </div>
                       </div>

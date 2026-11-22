@@ -191,7 +191,7 @@ export const SapFupExplorer: React.FC<SapFupExplorerProps> = ({
                 <div className="font-mono font-semibold text-cyan-700 dark:text-cyan-300 mb-1">
                   PROCESSOS_JSON ({selectedItem.processos.length})
                 </div>
-                <pre className="p-2.5 rounded-lg bg-slate-950 text-slate-200 overflow-x-auto font-mono">
+                <pre className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto font-mono">
                   {JSON.stringify(selectedItem.processos, null, 2)}
                 </pre>
               </div>
@@ -200,7 +200,7 @@ export const SapFupExplorer: React.FC<SapFupExplorerProps> = ({
                 <div className="font-mono font-semibold text-amber-700 dark:text-amber-300 mb-1">
                   DETALHES_FISCAIS_JSON ({selectedItem.detalhesFiscais.length})
                 </div>
-                <pre className="p-2.5 rounded-lg bg-slate-950 text-slate-200 overflow-x-auto font-mono">
+                <pre className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto font-mono">
                   {JSON.stringify(selectedItem.detalhesFiscais, null, 2)}
                 </pre>
               </div>
@@ -209,7 +209,7 @@ export const SapFupExplorer: React.FC<SapFupExplorerProps> = ({
                 <div className="font-mono font-semibold text-emerald-700 dark:text-emerald-300 mb-1">
                   FATURAS_JSON ({selectedItem.faturas.length}) &amp; FINANCEIRO_JSON ({selectedItem.financeiro.length})
                 </div>
-                <pre className="p-2.5 rounded-lg bg-slate-950 text-slate-200 overflow-x-auto font-mono">
+                <pre className="p-2.5 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50 text-slate-800 dark:bg-slate-950 dark:text-slate-200 overflow-x-auto font-mono">
                   {JSON.stringify(
                     { faturas: selectedItem.faturas, financeiro: selectedItem.financeiro },
                     null,

@@ -125,27 +125,31 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
     <div className="space-y-6">
       {/* Top 4 KPI Cards */}
       <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>{tr.executive.activePosTitle}</span>
-            <Package className="w-4 h-4 text-cyan-600 dark:text-cyan-400" />
+        <div className="bg-white/95 dark:bg-slate-900/90 border border-slate-200/85 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>{tr.executive.activePosTitle}</span>
+              <span className="w-8 h-8 rounded-xl bg-cyan-500/10 text-cyan-600 dark:text-cyan-400 flex items-center justify-center">
+                <Package className="w-4 h-4" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2.5">
+              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white tracking-tight">
+                {kpis.activePoCount} POs
+              </span>
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {fmt(tr.executive.openLines, { count: kpis.openItemCount })}
+              </span>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-3">
-            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-              {kpis.activePoCount} POs
-            </span>
-            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {fmt(tr.executive.openLines, { count: kpis.openItemCount })}
-            </span>
-          </div>
-          <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800/80 flex flex-wrap items-center justify-between gap-2 text-xs">
             <span className="text-slate-500 dark:text-slate-400">
               {tr.executive.openQty}{' '}
               <strong className="font-mono tabular-nums text-slate-900 dark:text-slate-100">
                 {formatNumber(kpis.totalOpenQty, 0)}
               </strong>
             </span>
-            <span className="font-mono tabular-nums text-cyan-700 dark:text-cyan-300 font-medium">
+            <span className="font-mono tabular-nums text-cyan-700 dark:text-cyan-300 font-semibold">
               {Object.entries(kpis.openValueByCurrency)
                 .map(([curr, val]) => formatCurrency(val, curr))
                 .join(' · ') || 'USD 0,00'}
@@ -153,39 +157,53 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>{tr.executive.deliveryHealthTitle}</span>
-            <Clock className="w-4 h-4 text-amber-600 dark:text-amber-400" />
+        <div className="bg-white/95 dark:bg-slate-900/90 border border-slate-200/85 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>{tr.executive.deliveryHealthTitle}</span>
+              <span className="w-8 h-8 rounded-xl bg-amber-500/10 text-amber-600 dark:text-amber-400 flex items-center justify-center">
+                <Clock className="w-4 h-4" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2.5">
+              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white tracking-tight">
+                {kpis.onTimeRate}%
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">{tr.executive.onTimeRate}</span>
+            </div>
+            <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-emerald-500 to-cyan-500"
+                style={{ width: `${Math.min(100, Math.max(0, kpis.onTimeRate))}%` }}
+              />
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-3">
-            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-              {kpis.onTimeRate}%
-            </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">{tr.executive.onTimeRate}</span>
-          </div>
-          <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-            <span className="text-emerald-700 dark:text-emerald-400 font-mono tabular-nums">
+          <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs">
+            <span className="text-emerald-700 dark:text-emerald-400 font-mono tabular-nums font-medium">
               {fmt(tr.executive.onTimeDone, { onTime: kpis.onTimeCount, done: kpis.completedCount })}
             </span>
-            <span className="text-rose-600 dark:text-rose-400 font-mono tabular-nums">
+            <span className="text-rose-600 dark:text-rose-400 font-mono tabular-nums font-medium">
               {fmt(tr.executive.delayedAvg, { count: kpis.delayedCount, days: kpis.avgDelayDays })}
             </span>
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>{tr.executive.activeProcessesTitle}</span>
-            <Ship className="w-4 h-4 text-indigo-600 dark:text-indigo-400" />
+        <div className="bg-white/95 dark:bg-slate-900/90 border border-slate-200/85 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>{tr.executive.activeProcessesTitle}</span>
+              <span className="w-8 h-8 rounded-xl bg-indigo-500/10 text-indigo-600 dark:text-indigo-400 flex items-center justify-center">
+                <Ship className="w-4 h-4" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2.5">
+              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white tracking-tight">
+                {kpis.processCounts.total}
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">{tr.executive.mfxRefs}</span>
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-3">
-            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-              {kpis.processCounts.total}
-            </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">{tr.executive.mfxRefs}</span>
-          </div>
-          <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs font-mono tabular-nums">
+          <div className="mt-3.5 pt-3 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs font-mono tabular-nums font-medium">
             <span className="text-cyan-700 dark:text-cyan-300">
               {fmt(tr.executive.transitCount, { count: kpis.processCounts.inTransit })}
             </span>
@@ -200,22 +218,32 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
           </div>
         </div>
 
-        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4">
-          <div className="flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-            <span>{tr.executive.drawbackTitle}</span>
-            <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+        <div className="bg-white/95 dark:bg-slate-900/90 border border-slate-200/85 dark:border-slate-800 rounded-2xl p-5 flex flex-col justify-between">
+          <div>
+            <div className="flex items-center justify-between text-xs font-medium text-slate-500 dark:text-slate-400">
+              <span>{tr.executive.drawbackTitle}</span>
+              <span className="w-8 h-8 rounded-xl bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 flex items-center justify-center">
+                <ShieldCheck className="w-4 h-4" />
+              </span>
+            </div>
+            <div className="mt-2.5 flex items-baseline gap-2.5">
+              <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white tracking-tight">
+                {drawbackPct}%
+              </span>
+              <span className="text-xs text-slate-500 dark:text-slate-400">{tr.executive.underAc}</span>
+            </div>
+            <div className="mt-2 h-1.5 w-full rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+              <div
+                className="h-full rounded-full bg-gradient-to-r from-cyan-500 to-indigo-500"
+                style={{ width: `${Math.min(100, Math.max(0, drawbackPct))}%` }}
+              />
+            </div>
           </div>
-          <div className="mt-2 flex items-baseline gap-3">
-            <span className="text-2xl font-bold font-mono tabular-nums text-slate-900 dark:text-white">
-              {drawbackPct}%
-            </span>
-            <span className="text-xs text-slate-500 dark:text-slate-400">{tr.executive.underAc}</span>
-          </div>
-          <div className="mt-2 pt-2 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-xs">
-            <span className="text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+          <div className="mt-3 pt-2.5 border-t border-slate-100 dark:border-slate-800/80 flex items-center justify-between text-xs">
+            <span className="text-slate-600 dark:text-slate-400 font-mono tabular-nums font-medium">
               DBK: {formatCurrency(kpis.drawbackFobBrl, 'BRL')}
             </span>
-            <span className="text-amber-700 dark:text-amber-300 font-mono tabular-nums">
+            <span className="text-amber-700 dark:text-amber-300 font-mono tabular-nums font-medium">
               {fmt(tr.executive.taxesLabel, { val: formatCurrency(kpis.totalTaxesBrl, 'BRL') })}
             </span>
           </div>

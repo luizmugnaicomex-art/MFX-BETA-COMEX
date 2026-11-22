@@ -6,14 +6,27 @@
     --font-display: 'Plus Jakarta Sans', system-ui, -apple-system, sans-serif;
     --font-sans: 'DM Sans', system-ui, -apple-system, sans-serif;
     --font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, monospace;
+
+    --surface-canvas: #f4f7fb;
+    --surface-card-shadow: 0 6px 24px -6px rgba(15, 23, 42, 0.06), 0 1px 3px 0 rgba(15, 23, 42, 0.03);
+    --surface-card-shadow-hover: 0 12px 32px -8px rgba(14, 165, 233, 0.12), 0 2px 6px 0 rgba(15, 23, 42, 0.04);
+  }
+
+  .dark {
+    --surface-canvas: #060a14;
+    --surface-card-shadow: 0 10px 30px -8px rgba(0, 0, 0, 0.5), inset 0 1px 0 0 rgba(255, 255, 255, 0.04);
+    --surface-card-shadow-hover: 0 14px 36px -8px rgba(6, 182, 212, 0.16), inset 0 1px 0 0 rgba(255, 255, 255, 0.07);
   }
 
   body {
     font-family: var(--font-sans);
+    background-color: var(--surface-canvas);
+    transition: background-color 180ms cubic-bezier(0.16, 1, 0.3, 1), color 180ms cubic-bezier(0.16, 1, 0.3, 1);
   }
 
   h1, h2, h3, .font-display {
     font-family: var(--font-display);
+    letter-spacing: -0.015em;
   }
 
   .font-mono, .tabular-nums {
@@ -21,10 +34,59 @@
   }
 }
 
+/* Fashionable ambient mesh canvas for main workspace & login portal */
+.mfx-ambient-canvas {
+  background-color: #f4f7fb;
+  background-image:
+    radial-gradient(ellipse 75% 45% at 15% -5%, rgba(14, 165, 233, 0.11), transparent 65%),
+    radial-gradient(ellipse 65% 45% at 85% -5%, rgba(99, 102, 241, 0.09), transparent 65%),
+    radial-gradient(ellipse 50% 40% at 50% 105%, rgba(16, 185, 129, 0.06), transparent 70%);
+}
+
+.dark .mfx-ambient-canvas {
+  background-color: #060a14;
+  background-image:
+    radial-gradient(ellipse 75% 45% at 15% -5%, rgba(6, 182, 212, 0.15), transparent 65%),
+    radial-gradient(ellipse 65% 45% at 85% -5%, rgba(99, 102, 241, 0.13), transparent 65%),
+    radial-gradient(ellipse 50% 40% at 50% 105%, rgba(16, 185, 129, 0.07), transparent 70%);
+}
+
+/* Boutique elevated card surfaces across all modules */
+main .rounded-xl.border,
+main .rounded-2xl.border {
+  border-radius: 1rem;
+  box-shadow: var(--surface-card-shadow);
+  transition: box-shadow 180ms cubic-bezier(0.16, 1, 0.3, 1), border-color 180ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Refined interactive input & select controls */
+input:not([type="checkbox"]):not([type="radio"]),
+select,
+textarea {
+  transition: border-color 150ms ease, box-shadow 150ms ease, background-color 150ms ease;
+}
+
+input:not([type="checkbox"]):not([type="radio"]):focus-visible,
+select:focus-visible,
+textarea:focus-visible {
+  outline: none;
+  border-color: #0891b2;
+  box-shadow: 0 0 0 3px rgba(6, 182, 212, 0.16);
+}
+
+/* Soft modern table headers & row hover polish */
+main table thead tr {
+  backdrop-filter: blur(8px);
+}
+
+main table tbody tr {
+  transition: background-color 120ms ease;
+}
+
 /* Custom sleek scrollbars for dense data tables */
 ::-webkit-scrollbar {
-  width: 8px;
-  height: 8px;
+  width: 7px;
+  height: 7px;
 }
 
 ::-webkit-scrollbar-track {
@@ -32,10 +94,10 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(100, 116, 139, 0.35);
-  border-radius: 4px;
+  background: rgba(148, 163, 184, 0.4);
+  border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(100, 116, 139, 0.55);
+  background: rgba(100, 116, 139, 0.65);
 }
