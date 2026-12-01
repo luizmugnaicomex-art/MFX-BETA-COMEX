@@ -1,6 +1,7 @@
 import type {
   AbcClass,
   AtoConcessorioMeta,
+  AuditReceiptStatus,
   CashFlowEntry,
   ComexChartsAnalyticsResult,
   ComexFilters,
@@ -47,7 +48,14 @@ import type {
   SimilarPairEvidence,
   SwotData,
 } from '../types/comex';
-import { daysBetween, formatDateBr } from './sapParser';
+import {
+  cleanValidIsoDate,
+  computeAuditReceiptStatus,
+  daysBetween,
+  formatDateBr,
+  parseNumber,
+  stripLeadingZeros,
+} from './sapParser';
 
 // NCM prefixes typically eligible/linked to Drawback Suspensão in MFX operations
 const DRAWBACK_COMMON_NCM_PREFIXES = ['7304', '7306', '3917', '8544', '8481', '7307', '4009', '7411', '7608'];
@@ -63,32 +71,32 @@ export function resolveItemFilterDate(
 ): string {
   switch (basis) {
     case 'PO':
-      return item.DATA_PEDIDO || '';
+      return cleanValidIsoDate(item.DATA_PEDIDO);
     case 'ETD':
-      return item.ETD || '';
+      return cleanValidIsoDate(item.ETD);
     case 'ETA':
-      return item.ETA || '';
+      return cleanValidIsoDate(item.ETA);
     case 'DI':
-      return item.DATA_DI || '';
+      return cleanValidIsoDate(item.DATA_DI);
     case 'DELIVERY':
       return (
-        item.DATA_ENTREGA_MFX ||
-        item.ULTIMA_DATA_RECEBIMENTO ||
-        item.DATA_ENTREGA_PREVISTA ||
+        cleanValidIsoDate(item.DATA_ENTREGA_MFX) ||
+        cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO) ||
+        cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
         ''
       );
     case 'OPS':
     default:
       return (
-        item.ETD ||
-        item.ETA ||
-        item.DATA_DI ||
-        item.FUP_DATA_PRESENCA_CARGA ||
-        item.DATA_DESEMBARACO ||
-        item.DATA_ENTREGA_MFX ||
-        item.DATA_PEDIDO ||
-        item.DATA_ENTREGA_PREVISTA ||
-        item.ULTIMA_DATA_RECEBIMENTO ||
+        cleanValidIsoDate(item.ETD) ||
+        cleanValidIsoDate(item.ETA) ||
+        cleanValidIsoDate(item.DATA_DI) ||
+        cleanValidIsoDate(item.FUP_DATA_PRESENCA_CARGA) ||
+        cleanValidIsoDate(item.DATA_DESEMBARACO) ||
+        cleanValidIsoDate(item.DATA_ENTREGA_MFX) ||
+        cleanValidIsoDate(item.DATA_PEDIDO) ||
+        cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
+        cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO) ||
         ''
       );
   }
@@ -107,9 +115,43 @@ export function extractAvailableYears(
   return Array.from(years).sort((a, b) => b.localeCompare(a));
 }
 
-export function filterFupItems(items: FupItemRow[], filters: ComexFilters): FupItemRow[] {
+export function filterFupItems(
+  items: FupItemRow[],
+  filters: ComexFilters,
+  overridesMap: Record<string, ShipmentOverrides> = {}
+): FupItemRow[] {
   const q = filters.search.trim().toLowerCase();
   const dateBasis: DateFilterBasis = filters.dateField || 'OPS';
+
+  let shipmentStatusByRef: Map<string, ShipmentOperationalStatus> | null = null;
+  const isShipmentStatusFilter = Boolean(filters.status && filters.status.startsWith('SHIPMENT::'));
+  const targetShipmentStatus = isShipmentStatusFilter
+    ? (filters.status.replace('SHIPMENT::', '') as ShipmentOperationalStatus)
+    : null;
+
+  if (isShipmentStatusFilter) {
+    shipmentStatusByRef = new Map<string, ShipmentOperationalStatus>();
+    const groupedByRef = new Map<string, FupItemRow[]>();
+    for (const item of items) {
+      if (
+        filters.hideDeleted &&
+        (item.LOEKZ === 'L' ||
+          item.STATUS_PRAZO_ENTREGA === 'ITEM EXCLUIDO' ||
+          item.STATUS_ITEM_SAP === 'ITEM EXCLUIDO')
+      ) {
+        continue;
+      }
+      const ref = item.ULTIMO_PROCESSO_IMPORTACAO?.trim();
+      if (!ref) continue;
+      const list = groupedByRef.get(ref) || [];
+      list.push(item);
+      groupedByRef.set(ref, list);
+    }
+    for (const [ref, groupItems] of groupedByRef.entries()) {
+      const ov = overridesMap[ref];
+      shipmentStatusByRef.set(ref, ov?.status || inferShipmentStatus(groupItems, ref));
+    }
+  }
 
   return items.filter((item) => {
     if (filters.hideDeleted) {
@@ -117,7 +159,16 @@ export function filterFupItems(items: FupItemRow[], filters: ComexFilters): FupI
         return false;
       }
     }
-    if (filters.pep && item.DESCRICAO_ELEMENTO_PEP !== filters.pep) return false;
+    if (
+      filters.pep &&
+      item.ELEMENTO_PEP !== filters.pep &&
+      item.projectCode !== filters.pep &&
+      item.projectDisplayLabel !== filters.pep &&
+      item.DESCRICAO_ELEMENTO_PEP !== filters.pep &&
+      item.ELEMENTO_PEP_INTERNO !== filters.pep
+    ) {
+      return false;
+    }
     if (filters.atoConcessorio) {
       if (filters.atoConcessorio === '__MISSING__') {
         if (item.FUP_ATO_CONCESSORIO) return false;
@@ -143,7 +194,24 @@ export function filterFupItems(items: FupItemRow[], filters: ComexFilters): FupI
       }
     }
     if (filters.buyer && item.NOME_COMPRADOR !== filters.buyer) return false;
-    if (filters.status && item.STATUS_PRAZO_ENTREGA !== filters.status) return false;
+    if (filters.status) {
+      if (isShipmentStatusFilter && targetShipmentStatus && shipmentStatusByRef) {
+        const ref = item.ULTIMO_PROCESSO_IMPORTACAO?.trim();
+        if (!ref || shipmentStatusByRef.get(ref) !== targetShipmentStatus) {
+          return false;
+        }
+      } else if (filters.status.startsWith('AUDIT::')) {
+        const targetAudit = filters.status.replace('AUDIT::', '') as AuditReceiptStatus;
+        if (item.auditReceiptStatus !== targetAudit) {
+          return false;
+        }
+      } else if (
+        item.STATUS_PRAZO_ENTREGA !== filters.status &&
+        item.auditReceiptStatus !== filters.status
+      ) {
+        return false;
+      }
+    }
 
     if (filters.year || filters.month) {
       const refIso = resolveItemFilterDate(item, dateBasis);
@@ -157,6 +225,9 @@ export function filterFupItems(items: FupItemRow[], filters: ComexFilters): FupI
         item.PEDIDO,
         item.ULTIMO_PROCESSO_IMPORTACAO,
         item.FUP_NUMEROS_PROCESSOS,
+        item.ELEMENTO_PEP,
+        item.projectCode,
+        item.projectDisplayLabel,
         item.DESCRICAO_ELEMENTO_PEP,
         item.ELEMENTO_PEP_INTERNO,
         item.FUP_ATO_CONCESSORIO,
@@ -168,6 +239,11 @@ export function filterFupItems(items: FupItemRow[], filters: ComexFilters): FupI
         item.DESCRICAO_MATERIAL_INGLES,
         item.NUM_DI,
         item.CONHECIMENTO_EMBARQUE,
+        item.STATUS_MIGO,
+        item.STATUS_MIRO,
+        item.ELIKZ,
+        item.auditReceiptStatus,
+        item.FUP_DOCUMENTOS_MIRO,
       ]
         .join(' ')
         .toLowerCase();
@@ -212,6 +288,10 @@ export interface ExecutiveKpis {
   pepProgress: Array<{
     pepCode: string;
     pepDescription: string;
+    projectDisplayLabel: string;
+    poCount: number;
+    openQty: number;
+    openValueByCurrency: Record<string, number>;
     totalOrdered: number;
     receivedQty: number;
     inTransitQty: number;
@@ -220,6 +300,17 @@ export interface ExecutiveKpis {
     pctInTransit: number;
     totalValueBrl: number;
   }>;
+  sapHygieneAudit: {
+    missingMigoTotalCount: number;
+    missingMigoPoCount: number;
+    clearedMissingMigoCount: number;
+    invoicedMissingMigoCount: number;
+    closedWithoutMigoCount: number;
+    partialReceiptOpenCount: number;
+    trueOpenPendingCount: number;
+    confirmedReceivedCount: number;
+    missingMigoValueBrl: number;
+  };
 }
 
 export function computeExecutiveKpis(
@@ -346,12 +437,16 @@ export function computeExecutiveKpis(
     }))
     .sort((a, b) => b.totalValueUsdOrOrig - a.totalValueUsdOrOrig);
 
-  // PEP Progress
+  // PEP Progress grouped by ELEMENTO PEP (Project Number)
   const pepMap = new Map<
     string,
     {
       pepCode: string;
       pepDescription: string;
+      projectDisplayLabel: string;
+      poSet: Set<string>;
+      openQty: number;
+      openValueByCurrency: Record<string, number>;
       totalOrdered: number;
       receivedQty: number;
       inTransitQty: number;
@@ -361,16 +456,50 @@ export function computeExecutiveKpis(
   >();
 
   for (const item of nonDeleted) {
-    const key = item.DESCRICAO_ELEMENTO_PEP || item.ELEMENTO_PEP_INTERNO || 'SEM PROJETO PEP';
+    const pepCode =
+      item.ELEMENTO_PEP ||
+      item.projectCode ||
+      item.ELEMENTO_PEP_INTERNO ||
+      item.DESCRICAO_ELEMENTO_PEP ||
+      'SEM ELEMENTO PEP';
+    const pepDesc = item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || pepCode;
+    const displayLabel =
+      item.projectDisplayLabel ||
+      (pepCode !== 'SEM ELEMENTO PEP' && pepDesc && pepDesc !== pepCode
+        ? `${pepCode} — ${pepDesc}`
+        : pepCode);
+    const key = pepCode;
+
     const entry = pepMap.get(key) || {
-      pepCode: item.ELEMENTO_PEP_INTERNO || '-',
-      pepDescription: key,
+      pepCode,
+      pepDescription: pepDesc,
+      projectDisplayLabel: displayLabel,
+      poSet: new Set<string>(),
+      openQty: 0,
+      openValueByCurrency: {},
       totalOrdered: 0,
       receivedQty: 0,
       inTransitQty: 0,
       pendingShipmentQty: 0,
       totalValueBrl: 0,
     };
+    if (
+      (entry.pepDescription === entry.pepCode || entry.pepDescription === 'SEM ELEMENTO PEP') &&
+      pepDesc &&
+      pepDesc !== pepCode
+    ) {
+      entry.pepDescription = pepDesc;
+      entry.projectDisplayLabel = `${pepCode} — ${pepDesc}`;
+    }
+    if (item.PEDIDO) entry.poSet.add(item.PEDIDO);
+    const openItemQty = Math.max(0, item.QUANTIDADE_PENDENTE);
+    entry.openQty += openItemQty;
+    if (openItemQty > 0) {
+      const ratio = item.QUANTIDADE_PEDIDA > 0 ? openItemQty / item.QUANTIDADE_PEDIDA : 1;
+      const openVal = item.VALOR_LIQUIDO * ratio;
+      const curr = item.MOEDA || 'USD';
+      entry.openValueByCurrency[curr] = (entry.openValueByCurrency[curr] || 0) + openVal;
+    }
     entry.totalOrdered += item.QUANTIDADE_PEDIDA;
     entry.receivedQty += item.QUANTIDADE_RECEBIDA_LIQUIDA;
     const isInTransit = Boolean(item.ULTIMO_PROCESSO_IMPORTACAO) && item.QUANTIDADE_PENDENTE > 0;
@@ -396,12 +525,55 @@ export function computeExecutiveKpis(
   }
 
   const pepProgress = Array.from(pepMap.values())
-    .map((p) => ({
+    .map(({ poSet, ...p }) => ({
       ...p,
+      poCount: poSet.size,
       pctReceived: p.totalOrdered > 0 ? Math.round((p.receivedQty / p.totalOrdered) * 1000) / 10 : 0,
       pctInTransit: p.totalOrdered > 0 ? Math.round((p.inTransitQty / p.totalOrdered) * 1000) / 10 : 0,
     }))
     .sort((a, b) => b.totalOrdered - a.totalOrdered);
+
+  // SAP Receipt & Ghost Order Audit (MIGO / MIRO / DI / ELIKZ Cross-Check)
+  const missingMigoOpenItems = openItems.filter(
+    (i) => i.auditReceiptStatus === 'Action Required: Cleared/Invoiced, Missing MIGO'
+  );
+  const missingMigoPoSet = new Set(missingMigoOpenItems.map((i) => i.PEDIDO).filter(Boolean));
+  const clearedMissingMigoCount = openItems.filter(
+    (i) => i.STATUS_MIGO === 'SEM RECEBIMENTO' && Boolean(cleanValidIsoDate(i.DATA_DESEMBARACO))
+  ).length;
+  const invoicedMissingMigoCount = openItems.filter(
+    (i) => i.STATUS_MIGO === 'SEM RECEBIMENTO' && i.STATUS_MIRO === 'COM MIRO'
+  ).length;
+  const closedWithoutMigoCount = nonDeleted.filter(
+    (i) => i.auditReceiptStatus === 'Audit: Closed Without MIGO (ELIKZ = X)'
+  ).length;
+  const partialReceiptOpenCount = openItems.filter(
+    (i) => i.auditReceiptStatus === 'Partial Receipt (Open Balance)'
+  ).length;
+  const trueOpenPendingCount = openItems.filter(
+    (i) => i.auditReceiptStatus === 'True Open / Pending Shipment'
+  ).length;
+  const confirmedReceivedCount = nonDeleted.filter(
+    (i) => i.auditReceiptStatus === 'Confirmed Received (MIGO)'
+  ).length;
+
+  let missingMigoValueBrl = 0;
+  for (const item of missingMigoOpenItems) {
+    const itemRate =
+      item.MOEDA === 'BRL'
+        ? 1
+        : item.MOEDA === 'EUR'
+          ? item.FUP_TAXA_EURO_PROCESSO || 6.12
+          : item.FUP_TAXA_DOLAR_PROCESSO || 5.65;
+    const ratio = item.QUANTIDADE_PEDIDA > 0 ? item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA : 1;
+    const fobBrl =
+      item.FUP_VALOR_MERCADORIA > 0
+        ? item.FUP_VALOR_MERCADORIA * ratio
+        : item.FUP_VALOR_FOB_REAIS_PROCESSO > 0
+          ? item.FUP_VALOR_FOB_REAIS_PROCESSO * ratio
+          : item.VALOR_LIQUIDO * ratio * itemRate;
+    missingMigoValueBrl += fobBrl;
+  }
 
   return {
     activePoCount: activePos.size,
@@ -419,35 +591,34 @@ export function computeExecutiveKpis(
     totalTaxesBrl,
     ncmSummary,
     pepProgress,
+    sapHygieneAudit: {
+      missingMigoTotalCount: missingMigoOpenItems.length,
+      missingMigoPoCount: missingMigoPoSet.size,
+      clearedMissingMigoCount,
+      invoicedMissingMigoCount,
+      closedWithoutMigoCount,
+      partialReceiptOpenCount,
+      trueOpenPendingCount,
+      confirmedReceivedCount,
+      missingMigoValueBrl,
+    },
   };
 }
 
 function mapCanalLabel(ch: string): 'VERDE' | 'AMARELO' | 'VERMELHO' | 'CINZA' | '-' {
-  if (ch === 'VD') return 'VERDE';
-  if (ch === 'AM') return 'AMARELO';
-  if (ch === 'VM') return 'VERMELHO';
-  if (ch === 'CZ') return 'CINZA';
+  const c = (ch || '').trim().toUpperCase();
+  if (c === 'VD' || c.startsWith('VERD')) return 'VERDE';
+  if (c === 'AM' || c.startsWith('AMAR')) return 'AMARELO';
+  if (c === 'VM' || c.startsWith('VERM')) return 'VERMELHO';
+  if (c === 'CZ' || c.startsWith('CINZ')) return 'CINZA';
   return '-';
 }
 
-function inferShipmentStatus(items: FupItemRow[]): ShipmentOperationalStatus {
-  const first = items[0];
-  if (!first) return 'AG. PRONTIDAO DA CARGA';
-  const allReceived = items.every((i) => i.QUANTIDADE_PENDENTE <= 0 || Boolean(i.DATA_ENTREGA_MFX) || Boolean(i.ULTIMA_DATA_RECEBIMENTO));
-  if (allReceived && (first.DATA_ENTREGA_MFX || first.ULTIMA_DATA_RECEBIMENTO)) {
-    return 'ENTREGUE';
-  }
-  const hasDrawbackExpectedButMissing = items.some((i) => isDrawbackExpectedNcm(i.FUP_NCMS) && !i.FUP_ATO_CONCESSORIO);
-  if (hasDrawbackExpectedButMissing && first.FUP_DATA_PRESENCA_CARGA && !first.DATA_DESEMBARACO) {
-    return 'PARADO AG. DRAWBACK';
-  }
-  if (first.FUP_DATA_PRESENCA_CARGA && !first.DATA_DESEMBARACO) {
-    return 'AG. DESEMBARAÇO';
-  }
-  if (first.ETD || first.CONHECIMENTO_EMBARQUE) {
-    return 'EM TRÂNSITO';
-  }
-  return 'AG. PRONTIDAO DA CARGA';
+function cleanNonZeroCode(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  const s = String(val).trim();
+  if (!s || s === '-' || /^0+([./-]0+)*$/.test(s)) return '';
+  return s;
 }
 
 export function extractNfDocnumFromProcess(proc?: ProcessDetailJson): string {
@@ -473,7 +644,137 @@ export function findProcessJsonForRef(
     );
     if (matched) return matched;
   }
-  return processos[0] || {};
+  return processos[processos.length - 1] || processos[0] || {};
+}
+
+export function inferShipmentStatus(
+  items: FupItemRow[],
+  procRef?: string
+): ShipmentOperationalStatus {
+  const first = items[0];
+  if (!first) return 'AG. PRONTIDAO DA CARGA';
+
+  const ref = (procRef || first.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+  const procJson = findProcessJsonForRef(first.processos, ref);
+
+  const entregaMfx =
+    cleanValidIsoDate(procJson.DATA_ENTREGA_MFX) ||
+    cleanValidIsoDate(procJson.DT_CARGA_NAC) ||
+    cleanValidIsoDate(procJson.DATA_LIB_RECEB) ||
+    items.map((i) => cleanValidIsoDate(i.DATA_ENTREGA_MFX)).find(Boolean) ||
+    '';
+
+  const desembaraco =
+    cleanValidIsoDate(procJson.DT_DESEMBARACO) ||
+    items.map((i) => cleanValidIsoDate(i.DATA_DESEMBARACO)).find(Boolean) ||
+    '';
+
+  const presenca =
+    cleanValidIsoDate(procJson.DATA_PRES_CARGA) ||
+    items.map((i) => cleanValidIsoDate(i.FUP_DATA_PRESENCA_CARGA)).find(Boolean) ||
+    '';
+
+  const dataDi =
+    cleanValidIsoDate(procJson.DT_DI) ||
+    items.map((i) => cleanValidIsoDate(i.DATA_DI)).find(Boolean) ||
+    '';
+
+  const numDi =
+    cleanNonZeroCode(procJson.NUM_DI) ||
+    items.map((i) => cleanNonZeroCode(i.NUM_DI)).find(Boolean) ||
+    '';
+
+  const canal =
+    cleanNonZeroCode(procJson.CANAL_PARAMETRIZ) ||
+    items.map((i) => cleanNonZeroCode(i.FUP_CANAL_PARAMETRIZACAO)).find(Boolean) ||
+    '';
+
+  const nfDoc = extractNfDocnumFromProcess(procJson);
+  const nfDate =
+    cleanValidIsoDate(procJson.DATA_NF_ENTRADA) ||
+    cleanValidIsoDate(procJson.NF_DATA_CRIACAO) ||
+    cleanValidIsoDate(procJson.DT_NF) ||
+    cleanValidIsoDate(procJson.DATA_NF) ||
+    '';
+
+  const armazenagem = Math.max(
+    parseNumber(procJson.ARMAZENAGEM),
+    ...items.map((i) => parseNumber(i.FUP_ARMAZENAGEM_PROCESSO)),
+    0
+  );
+
+  const etd =
+    cleanValidIsoDate(procJson.DT_CONFIRM_EMBARQUE) ||
+    cleanValidIsoDate(procJson.DT_PREV_EMBARQUE) ||
+    items.map((i) => cleanValidIsoDate(i.ETD)).find(Boolean) ||
+    '';
+
+  const eta =
+    cleanValidIsoDate(procJson.DT_EFET_CHEG) ||
+    cleanValidIsoDate(procJson.DT_PREV_CHEG_NAV) ||
+    items.map((i) => cleanValidIsoDate(i.ETA)).find(Boolean) ||
+    '';
+
+  const blAwb =
+    cleanNonZeroCode(procJson.CONHECIMENTO_EMBARQUE) ||
+    cleanNonZeroCode(procJson.NUM_CONHECIMENTO) ||
+    cleanNonZeroCode(procJson.NUM_BL) ||
+    cleanNonZeroCode(procJson.BL_AWB) ||
+    cleanNonZeroCode(procJson.NUM_MASTER) ||
+    items.map((i) => cleanNonZeroCode(i.CONHECIMENTO_EMBARQUE)).find(Boolean) ||
+    '';
+
+  const ultRecebimento =
+    items.map((i) => cleanValidIsoDate(i.ULTIMA_DATA_RECEBIMENTO)).find(Boolean) || '';
+
+  const allPoItemsCompleted = items.every(
+    (i) =>
+      i.QUANTIDADE_PENDENTE <= 0 || i.STATUS_PRAZO_ENTREGA === 'ENTREGA CONCLUIDA SAP'
+  );
+
+  const isSittingAtPortAwaitingClearance =
+    Boolean(presenca || numDi || dataDi || canal) && !desembaraco && !entregaMfx;
+
+  // 1. Delivered to MFX:
+  // - Explicit delivery date to MFX on the process, OR
+  // - Customs clearance completed AND Entry Nota Fiscal (DOCNUM/NF) issued with all PO items completed, OR
+  // - All PO items completed in SAP with valid receipt/clearance date and not currently awaiting customs clearance at port.
+  if (
+    Boolean(entregaMfx) ||
+    (Boolean(desembaraco && (nfDoc || nfDate)) && allPoItemsCompleted) ||
+    (allPoItemsCompleted &&
+      Boolean(desembaraco || nfDoc || ultRecebimento) &&
+      !isSittingAtPortAwaitingClearance)
+  ) {
+    return 'ENTREGUE';
+  }
+
+  // 2. Arrived at Brazilian Port/Airport or in Customs Clearance:
+  const isAtPortOrCustoms = Boolean(
+    presenca || numDi || dataDi || canal || desembaraco || nfDoc || armazenagem > 0
+  );
+
+  const hasDrawbackExpectedButMissing = items.some(
+    (i) =>
+      isDrawbackExpectedNcm(i.FUP_NCMS) &&
+      !cleanNonZeroCode(i.FUP_ATO_CONCESSORIO) &&
+      !cleanNonZeroCode(procJson.NUM_ATO_CONCESS)
+  );
+
+  if (isAtPortOrCustoms) {
+    if (hasDrawbackExpectedButMissing && !desembaraco && !numDi) {
+      return 'PARADO AG. DRAWBACK';
+    }
+    return 'AG. DESEMBARAÇO';
+  }
+
+  // 3. Shipped / In Transit:
+  if (etd || blAwb || eta) {
+    return 'EM TRÂNSITO';
+  }
+
+  // 4. Process opened, awaiting cargo readiness:
+  return 'AG. PRONTIDAO DA CARGA';
 }
 
 export function buildShipmentProcesses(
@@ -499,27 +800,55 @@ export function buildShipmentProcesses(
 
     const poList = Array.from(new Set(groupItems.map((i) => i.PEDIDO).filter(Boolean))).join(', ');
     const acList = Array.from(new Set(groupItems.map((i) => i.FUP_ATO_CONCESSORIO).filter(Boolean))).join(', ');
-    const linha = Array.from(new Set(groupItems.map((i) => i.DESCRICAO_ELEMENTO_PEP).filter(Boolean))).join(' / ');
+    const linha = Array.from(
+      new Set(
+        groupItems
+          .map((i) => {
+            const code = (i.ELEMENTO_PEP || i.projectCode || i.ELEMENTO_PEP_INTERNO || '').trim();
+            const desc = (i.DESCRICAO_ELEMENTO_PEP || i.projectDescription || '').trim();
+            if (code && code !== 'SEM ELEMENTO PEP' && desc && desc !== code) {
+              return `${code} - ${desc}`;
+            }
+            if (code && code !== 'SEM ELEMENTO PEP') return code;
+            return desc || code;
+          })
+          .filter(Boolean)
+      )
+    ).join(' / ');
     const miroList = Array.from(new Set(groupItems.map((i) => i.FUP_DOCUMENTOS_MIRO).filter(Boolean))).join(', ');
     const paidList = Array.from(new Set(groupItems.map((i) => i.FUP_DOCUMENTOS_COMPENSACAO).filter(Boolean))).join(', ');
 
     const currency = primary.MOEDA || 'USD';
     const taxaUsd =
-      groupItems.find((i) => i.FUP_TAXA_DOLAR_PROCESSO > 0)?.FUP_TAXA_DOLAR_PROCESSO || 5.65;
+      groupItems.find((i) => i.FUP_TAXA_DOLAR_PROCESSO > 0)?.FUP_TAXA_DOLAR_PROCESSO ||
+      parseNumber(procJson.TAXA_DOLAR) ||
+      5.65;
     const taxaEur =
-      groupItems.find((i) => i.FUP_TAXA_EURO_PROCESSO > 0)?.FUP_TAXA_EURO_PROCESSO || 6.12;
+      groupItems.find((i) => i.FUP_TAXA_EURO_PROCESSO > 0)?.FUP_TAXA_EURO_PROCESSO ||
+      parseNumber(procJson.TAXA_EURO) ||
+      6.12;
     const ptax = currency === 'BRL' ? 1 : currency === 'EUR' ? taxaEur : taxaUsd;
 
     const invoiceValue = groupItems.reduce((s, i) => s + i.VALOR_LIQUIDO, 0);
     const brlMercSum = groupItems.reduce((s, i) => s + i.FUP_VALOR_MERCADORIA, 0);
-    const maxProcFob = Math.max(...groupItems.map((i) => i.FUP_VALOR_FOB_REAIS_PROCESSO), 0);
+    const maxProcFob = Math.max(
+      ...groupItems.map((i) => i.FUP_VALOR_FOB_REAIS_PROCESSO),
+      parseNumber(procJson.VALOR_FOB_REAIS),
+      0
+    );
     const brlFob = brlMercSum > 0 ? brlMercSum : maxProcFob > 0 ? maxProcFob : invoiceValue * ptax;
     const usdFob = currency === 'USD' ? invoiceValue : brlFob / taxaUsd;
 
     const brlFrete = groupItems.reduce((s, i) => s + i.FUP_TOTAL_FRETE_FISCAL_ITEM, 0);
     const freightCost = ov.freightCost !== undefined ? ov.freightCost : ptax > 0 ? Math.round((brlFrete / ptax) * 100) / 100 : 0;
     const brlCifSum = groupItems.reduce((s, i) => s + i.FUP_VALOR_ADUANEIRO, 0);
-    const brlCif = brlCifSum > 0 ? brlCifSum : brlFob + brlFrete + groupItems.reduce((s, i) => s + i.FUP_TOTAL_SEGURO_FISCAL_ITEM, 0);
+    const procCifBrl = parseNumber(procJson.VALOR_CIF_REAIS);
+    const brlCif =
+      brlCifSum > 0
+        ? brlCifSum
+        : procCifBrl > 0
+          ? procCifBrl
+          : brlFob + brlFrete + groupItems.reduce((s, i) => s + i.FUP_TOTAL_SEGURO_FISCAL_ITEM, 0);
 
     const impostos = groupItems.reduce(
       (s, i) =>
@@ -533,34 +862,116 @@ export function buildShipmentProcesses(
       0
     );
 
-    const armazenagem = Math.max(...groupItems.map((i) => i.FUP_ARMAZENAGEM_PROCESSO), 0);
-    const afrmm = Math.max(...groupItems.map((i) => i.FUP_AFRMM_PROCESSO), 0);
+    const armazenagem = Math.max(
+      ...groupItems.map((i) => i.FUP_ARMAZENAGEM_PROCESSO),
+      parseNumber(procJson.ARMAZENAGEM),
+      0
+    );
+    const afrmm = Math.max(
+      ...groupItems.map((i) => i.FUP_AFRMM_PROCESSO),
+      parseNumber(procJson.AFRMM),
+      0
+    );
 
-    const presenca = primary.FUP_DATA_PRESENCA_CARGA;
-    const recebimento = primary.ULTIMA_DATA_RECEBIMENTO || primary.DATA_ENTREGA_MFX;
-    const etd = primary.ETD;
-    const eta = primary.ETA;
+    const presenca =
+      groupItems.map((i) => cleanValidIsoDate(i.FUP_DATA_PRESENCA_CARGA)).find(Boolean) ||
+      cleanValidIsoDate(procJson.DATA_PRES_CARGA);
+    const desembaraco =
+      groupItems.map((i) => cleanValidIsoDate(i.DATA_DESEMBARACO)).find(Boolean) ||
+      cleanValidIsoDate(procJson.DT_DESEMBARACO);
+    const entregaMfx =
+      groupItems.map((i) => cleanValidIsoDate(i.DATA_ENTREGA_MFX)).find(Boolean) ||
+      cleanValidIsoDate(procJson.DATA_ENTREGA_MFX) ||
+      cleanValidIsoDate(procJson.DT_CARGA_NAC) ||
+      cleanValidIsoDate(procJson.DATA_LIB_RECEB);
+    const dataDi =
+      groupItems.map((i) => cleanValidIsoDate(i.DATA_DI)).find(Boolean) ||
+      cleanValidIsoDate(procJson.DT_DI);
+    const numDi =
+      groupItems.map((i) => cleanNonZeroCode(i.NUM_DI)).find(Boolean) ||
+      cleanNonZeroCode(procJson.NUM_DI);
+    const canalCode =
+      groupItems.map((i) => cleanNonZeroCode(i.FUP_CANAL_PARAMETRIZACAO)).find(Boolean) ||
+      cleanNonZeroCode(procJson.CANAL_PARAMETRIZ);
+    const etd =
+      groupItems.map((i) => cleanValidIsoDate(i.ETD)).find(Boolean) ||
+      cleanValidIsoDate(procJson.DT_CONFIRM_EMBARQUE) ||
+      cleanValidIsoDate(procJson.DT_PREV_EMBARQUE);
+    const eta =
+      groupItems.map((i) => cleanValidIsoDate(i.ETA)).find(Boolean) ||
+      cleanValidIsoDate(procJson.DT_EFET_CHEG) ||
+      cleanValidIsoDate(procJson.DT_PREV_CHEG_NAV);
+    const blAwb =
+      groupItems.map((i) => cleanNonZeroCode(i.CONHECIMENTO_EMBARQUE)).find(Boolean) ||
+      cleanNonZeroCode(procJson.CONHECIMENTO_EMBARQUE) ||
+      cleanNonZeroCode(procJson.NUM_CONHECIMENTO) ||
+      cleanNonZeroCode(procJson.NUM_BL) ||
+      cleanNonZeroCode(procJson.BL_AWB) ||
+      cleanNonZeroCode(procJson.NUM_MASTER);
+    const nfDoc = extractNfDocnumFromProcess(procJson);
+    const nfDate =
+      cleanValidIsoDate(procJson.DATA_NF_ENTRADA) ||
+      cleanValidIsoDate(procJson.NF_DATA_CRIACAO) ||
+      cleanValidIsoDate(procJson.DT_NF) ||
+      cleanValidIsoDate(procJson.DATA_NF);
 
-    const days = presenca && recebimento ? Math.max(0, daysBetween(presenca, recebimento)) : presenca ? Math.max(0, daysBetween(presenca, new Date().toISOString().slice(0, 10))) : 0;
+    const inferredStatus = inferShipmentStatus(groupItems, ref);
+    const effectiveStatus = ov.status || inferredStatus;
+
+    const ultRecebimento =
+      groupItems.map((i) => cleanValidIsoDate(i.ULTIMA_DATA_RECEBIMENTO)).find(Boolean) || '';
+    const recebimento =
+      entregaMfx ||
+      (effectiveStatus === 'ENTREGUE' ? ultRecebimento || nfDate || desembaraco : '');
+
+    const endStayIso = recebimento || desembaraco || new Date().toISOString().slice(0, 10);
+    const days = presenca ? Math.max(0, daysBetween(presenca, endStayIso)) : 0;
     const periodos = days > 0 ? Math.ceil(days / 10) : 0;
-    const transitTime = procJson.TRANSIT_TIME_ATUALIZADO || (etd && eta ? Math.max(0, daysBetween(etd, eta)) : 0);
-    const leadTime = procJson.LEAD_TIME_ENTREGA || (etd && recebimento ? Math.max(0, daysBetween(etd, recebimento)) : 0);
+    const transitTimeRaw = parseNumber(procJson.TRANSIT_TIME_ATUALIZADO);
+    const transitTime =
+      transitTimeRaw > 0 ? transitTimeRaw : etd && eta ? Math.max(0, daysBetween(etd, eta)) : 0;
+    const leadTimeRaw = parseNumber(procJson.LEAD_TIME_ENTREGA);
+    const leadTime =
+      leadTimeRaw > 0
+        ? leadTimeRaw
+        : etd && recebimento
+          ? Math.max(0, daysBetween(etd, recebimento))
+          : 0;
 
-    const trucking = ov.truckingCost ?? procJson.FRETE_NACIONAL ?? 0;
-    const brokerFee = ov.brokerFee ?? procJson.BROKER_FEE ?? 0;
-    const liFee = ov.liFee ?? procJson.LI_FEE ?? 0;
-    const demurrage = ov.demurrageCost ?? procJson.DEMURRAGE_COST ?? 0;
+    const trucking = ov.truckingCost ?? parseNumber(procJson.FRETE_NACIONAL);
+    const brokerFee = ov.brokerFee ?? parseNumber(procJson.BROKER_FEE);
+    const liFee = ov.liFee ?? parseNumber(procJson.LI_FEE);
+    const demurrage = ov.demurrageCost ?? parseNumber(procJson.DEMURRAGE_COST);
 
     const totalCostBrl = armazenagem + trucking + brokerFee + brlFrete + liFee + demurrage + afrmm;
     const pctCostCif = brlCif > 0 ? Math.round((totalCostBrl / brlCif) * 10000) / 100 : 0;
     const pctCostFob = brlFob > 0 ? Math.round((totalCostBrl / brlFob) * 10000) / 100 : 0;
 
+    const modalCode =
+      primary.FUP_TIPO_EMBARQUE ||
+      (String(procJson.TIPO_EMBARQUE || '')
+        .trim()
+        .toUpperCase()
+        .startsWith('A')
+        ? 'A'
+        : String(procJson.TIPO_EMBARQUE || '')
+              .trim()
+              .toUpperCase()
+              .startsWith('M')
+          ? 'M'
+          : String(procJson.TIPO_EMBARQUE || '')
+                .trim()
+                .toUpperCase()
+                .startsWith('R')
+            ? 'R'
+            : '');
+
     const modalLabel =
-      primary.FUP_TIPO_EMBARQUE === 'A'
+      modalCode === 'A'
         ? 'AÉREO'
-        : primary.FUP_TIPO_EMBARQUE === 'M'
+        : modalCode === 'M'
           ? 'MARÍTIMO'
-          : primary.FUP_TIPO_EMBARQUE === 'R'
+          : modalCode === 'R'
             ? 'RODOVIÁRIO'
             : '-';
 
@@ -568,6 +979,11 @@ export function buildShipmentProcesses(
       ov.regTrib ||
       procJson.REGIME_TRIBUTARIO ||
       (acList ? 'DRAWBACK SUSP.' : 'REC. INTEGRAL');
+
+    const rawCntr = (procJson.TIPO_CONTEINER || procJson.TIPO_CONTAINER || '').trim();
+    const rawDespachante = stripLeadingZeros(procJson.DESPACHANTE || '');
+    const brokerLabel =
+      rawDespachante && rawDespachante !== '0' ? rawDespachante : 'OMEGA';
 
     rows.push({
       ref,
@@ -582,30 +998,30 @@ export function buildShipmentProcesses(
       ptax,
       freightCost,
       brlFrete,
-      blAwb: primary.CONHECIMENTO_EMBARQUE || '-',
+      blAwb: blAwb || '-',
       master: procJson.NUM_MASTER || '-',
       modal: modalLabel,
-      incoterm: primary.FUP_INCOTERM || '-',
-      cntr: procJson.TIPO_CONTEINER || (primary.FUP_TIPO_EMBARQUE === 'A' ? 'LCL/AIR' : '-'),
+      incoterm: primary.FUP_INCOTERM || procJson.INCO1 || '-',
+      cntr: rawCntr || (modalCode === 'A' ? 'LCL/AIR' : '-'),
       seal: procJson.LACRE || '-',
       ...(() => {
         const counts = parseContainerCounts(
-          procJson.TIPO_CONTEINER,
-          procJson.CONTAINERS_20,
-          procJson.CONTAINERS_40
+          rawCntr,
+          parseNumber(procJson.CONTAINERS_20) || undefined,
+          parseNumber(procJson.CONTAINERS_40) || undefined
         );
         return { c20: counts.c20, c40: counts.c40 };
       })(),
       invPck: ov.invPckStatus || (procJson.INV_DO_EXPORTADOR ? 'OK' : 'PEND'),
-      origBl: ov.origBlStatus || (primary.CONHECIMENTO_EMBARQUE ? 'OK' : 'PEND'),
+      origBl: ov.origBlStatus || (blAwb ? 'OK' : 'PEND'),
       regTrib,
       acSub: ov.acSub || procJson.AC_SUB || (acList ? 'VINCULADO' : '-'),
 
       ie: procJson.INV_DO_EXPORTADOR || '-',
-      broker: procJson.DESPACHANTE || 'OMEGA',
+      broker: brokerLabel,
       valorPreAlert: invoiceValue,
       preAlert: ov.preAlertDate || (etd ? formatDateBr(etd) : '-'),
-      diDraft: ov.diDraftDate || (primary.DATA_DI ? formatDateBr(primary.DATA_DI) : '-'),
+      diDraft: ov.diDraftDate || (dataDi ? formatDateBr(dataDi) : '-'),
       ptaxPreAlert: ptax,
       invoiceValue,
       currency,
@@ -613,8 +1029,8 @@ export function buildShipmentProcesses(
       brlInvoice: brlFob,
       paid: paidList || '-',
       trackingNum: ov.trackingNum || procJson.TRACKING_NUM || '-',
-      docBroker: ov.docBrokerDate || (primary.DATA_DI ? 'ENTREGUE' : 'AG. DOCS'),
-      blBroker: ov.blBrokerDate || (primary.CONHECIMENTO_EMBARQUE ? 'OK' : 'PEND'),
+      docBroker: ov.docBrokerDate || (dataDi || numDi ? 'ENTREGUE' : 'AG. DOCS'),
+      blBroker: ov.blBrokerDate || (blAwb ? 'OK' : 'PEND'),
 
       fromPort: procJson.PORTO_EMBRAQUE || '-',
       etd: formatDateBr(etd),
@@ -623,30 +1039,29 @@ export function buildShipmentProcesses(
       transEta: ov.transEta || '-',
       transEtd: ov.transEtd || '-',
       eta: formatDateBr(eta),
-      etaFactory: formatDateBr(primary.DATA_ENTREGA_MFX || primary.DATA_ENTREGA_PREVISTA),
+      etaFactory: formatDateBr(entregaMfx || cleanValidIsoDate(primary.DATA_ENTREGA_PREVISTA)),
 
-      berthing: ov.berthingDate || procJson.BERTHING_DATE || formatDateBr(presenca),
+      berthing:
+        ov.berthingDate ||
+        (cleanValidIsoDate(procJson.BERTHING_DATE)
+          ? formatDateBr(procJson.BERTHING_DATE)
+          : formatDateBr(presenca)),
       terminal: procJson.TERMINAL_ATRAC || '-',
       presenca: formatDateBr(presenca),
       numerario: ov.numerarioDate || formatDateBr(procJson.DATA_SOL_NUMERARIO),
-      valorAdt: ov.valorAdt ?? procJson.VALOR_ADT ?? 0,
-      registro: formatDateBr(primary.DATA_DI),
-      diNum: primary.NUM_DI || '-',
+      valorAdt: ov.valorAdt ?? parseNumber(procJson.VALOR_ADT),
+      registro: formatDateBr(dataDi),
+      diNum: numDi || '-',
       ptaxDi: ptax,
       impostos,
       afrmm,
-      ecotax: ov.ecotax ?? procJson.ECOTAX ?? 0,
-      canal: mapCanalLabel(primary.FUP_CANAL_PARAMETRIZACAO),
-      desCi: formatDateBr(primary.DATA_DESEMBARACO),
-      espelho: ov.espelho || (primary.NUM_DI ? 'EMITIDO' : '-'),
-      minuta: ov.minuta || (primary.NUM_DI ? 'APROVADA' : '-'),
-      ...(() => {
-        const nfDoc = extractNfDocnumFromProcess(procJson);
-        return {
-          nfStatus: ov.nfStatus || (nfDoc ? 'EMITIDA' : '-'),
-          nfNum: nfDoc || '-',
-        };
-      })(),
+      ecotax: ov.ecotax ?? parseNumber(procJson.ECOTAX),
+      canal: mapCanalLabel(canalCode),
+      desCi: formatDateBr(desembaraco),
+      espelho: ov.espelho || (numDi ? 'EMITIDO' : '-'),
+      minuta: ov.minuta || (numDi ? 'APROVADA' : '-'),
+      nfStatus: ov.nfStatus || (nfDoc ? 'EMITIDA' : '-'),
+      nfNum: nfDoc || '-',
       transportadora: procJson.TRANSP_DI || '-',
       freteNac: trucking,
       recebimento: formatDateBr(recebimento),
@@ -671,7 +1086,7 @@ export function buildShipmentProcesses(
       usdFob,
       pctCostCif,
       pctCostFob,
-      status: ov.status || inferShipmentStatus(groupItems),
+      status: effectiveStatus,
       items: groupItems,
     });
   }
@@ -877,7 +1292,7 @@ export function buildOrderStatusMatrix(
       return a.number.localeCompare(b.number);
     });
 
-  // Group by Project PEP -> Material
+  // Group by Project ELEMENTO PEP -> Material
   const sectionMap = new Map<
     string,
     {
@@ -889,8 +1304,9 @@ export function buildOrderStatusMatrix(
   >();
 
   for (const item of items) {
-    const pepDesc = item.DESCRICAO_ELEMENTO_PEP || 'GERAL / SEM ELEMENTO PEP';
-    const pepCode = item.ELEMENTO_PEP_INTERNO || '-';
+    const rawPepCode = (item.ELEMENTO_PEP || item.projectCode || item.ELEMENTO_PEP_INTERNO || '').trim();
+    const pepCode = rawPepCode || 'SEM ELEMENTO PEP';
+    const pepDesc = (item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || '').trim() || pepCode;
     const sectionKey = `${pepCode}::${pepDesc}`;
     let section = sectionMap.get(sectionKey);
     if (!section) {
@@ -906,6 +1322,20 @@ export function buildOrderStatusMatrix(
     const matKey = item.MATERIAL || item.DESCRICAO_MATERIAL || item.id;
     let matRow = section.materialsMap.get(matKey);
     if (!matRow) {
+      const displayPep =
+        pepCode !== 'SEM ELEMENTO PEP' && pepDesc && pepDesc !== pepCode
+          ? `${pepCode} - ${pepDesc}`
+          : pepCode !== 'SEM ELEMENTO PEP'
+            ? pepCode
+            : pepDesc || 'SEM ELEMENTO PEP';
+      const initialAudit =
+        item.auditReceiptStatus ||
+        computeAuditReceiptStatus({
+          statusMigo: item.STATUS_MIGO,
+          statusMiro: item.STATUS_MIRO,
+          dataDesembaraco: item.DATA_DESEMBARACO,
+          elikz: item.ELIKZ,
+        });
       matRow = {
         rowKey: `${sectionKey}::${matKey}`,
         materialCode: item.MATERIAL,
@@ -914,13 +1344,55 @@ export function buildOrderStatusMatrix(
         ncm: item.FUP_NCMS || '-',
         um: item.UNIDADE || 'UND',
         estoque: item.ESTOQUE_SOMA_TRES_CATEGORIAS_PLANTA_0003,
-        elementoPep: item.DESCRICAO_ELEMENTO_PEP || item.ELEMENTO_PEP_INTERNO || '-',
-        elementoPepCode: item.ELEMENTO_PEP_INTERNO || '',
+        pendingQty: Math.max(0, item.QUANTIDADE_PENDENTE),
+        statusMigo: item.STATUS_MIGO || 'SEM RECEBIMENTO',
+        statusMiro: item.STATUS_MIRO || 'SEM MIRO',
+        ultimaDataRecebimento: cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO),
+        dataDesembaraco: cleanValidIsoDate(item.DATA_DESEMBARACO),
+        elikz: item.ELIKZ || '',
+        auditReceiptStatus: initialAudit,
+        auditReceiptLabel: initialAudit,
+        elementoPep: displayPep,
+        elementoPepCode: rawPepCode || (pepCode !== 'SEM ELEMENTO PEP' ? pepCode : ''),
         quantities: {},
         qtdAcDefault: 0,
         acNumber: item.FUP_ATO_CONCESSORIO,
       };
       section.materialsMap.set(matKey, matRow);
+    } else {
+      matRow.pendingQty += Math.max(0, item.QUANTIDADE_PENDENTE);
+      const itemRecIso = cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO);
+      if (itemRecIso && (!matRow.ultimaDataRecebimento || itemRecIso > matRow.ultimaDataRecebimento)) {
+        matRow.ultimaDataRecebimento = itemRecIso;
+      }
+      const itemDesIso = cleanValidIsoDate(item.DATA_DESEMBARACO);
+      if (itemDesIso && (!matRow.dataDesembaraco || itemDesIso > matRow.dataDesembaraco)) {
+        matRow.dataDesembaraco = itemDesIso;
+      }
+      if (item.STATUS_MIRO === 'COM MIRO') {
+        matRow.statusMiro = 'COM MIRO';
+      }
+      if (item.STATUS_MIGO !== matRow.statusMigo) {
+        if (
+          matRow.statusMigo === 'RECEBIMENTO PARCIAL' ||
+          item.STATUS_MIGO === 'RECEBIMENTO PARCIAL' ||
+          (matRow.statusMigo.startsWith('RECEBIDO') && item.STATUS_MIGO === 'SEM RECEBIMENTO') ||
+          (matRow.statusMigo === 'SEM RECEBIMENTO' && item.STATUS_MIGO.startsWith('RECEBIDO'))
+        ) {
+          matRow.statusMigo = 'RECEBIMENTO PARCIAL';
+        }
+      }
+      if (item.ELIKZ === 'X' && matRow.pendingQty <= 0) {
+        matRow.elikz = 'X';
+      }
+      const updatedAudit = computeAuditReceiptStatus({
+        statusMigo: matRow.statusMigo,
+        statusMiro: matRow.statusMiro,
+        dataDesembaraco: matRow.dataDesembaraco,
+        elikz: matRow.elikz,
+      });
+      matRow.auditReceiptStatus = updatedAudit;
+      matRow.auditReceiptLabel = updatedAudit;
     }
 
     const { key: colKey, isBl } = getItemColKey(item);
@@ -943,7 +1415,12 @@ export function buildOrderStatusMatrix(
     sectionKey: sec.sectionKey,
     pepCode: sec.pepCode,
     pepDescription: sec.pepDescription,
-    label: sec.pepCode !== '-' ? `${sec.pepDescription} (${sec.pepCode})` : sec.pepDescription,
+    label:
+      sec.pepCode && sec.pepCode !== '-' && sec.pepCode !== 'SEM ELEMENTO PEP' && sec.pepDescription && sec.pepDescription !== sec.pepCode
+        ? `${sec.pepCode} - ${sec.pepDescription}`
+        : sec.pepCode !== '-'
+          ? sec.pepCode
+          : sec.pepDescription,
     materials: Array.from(sec.materialsMap.values()).sort((a, b) =>
       a.materialCode.localeCompare(b.materialCode)
     ),
@@ -964,6 +1441,17 @@ export function buildCashFlowData(
       item.MOEDA === 'EUR'
         ? item.FUP_TAXA_EURO_PROCESSO || 6.12
         : item.FUP_TAXA_DOLAR_PROCESSO || 5.65;
+    const itemPepCode =
+      item.ELEMENTO_PEP ||
+      item.projectCode ||
+      item.ELEMENTO_PEP_INTERNO ||
+      item.DESCRICAO_ELEMENTO_PEP ||
+      'SEM ELEMENTO PEP';
+    const itemPepLabel =
+      item.projectDisplayLabel ||
+      (itemPepCode !== 'SEM ELEMENTO PEP' && item.DESCRICAO_ELEMENTO_PEP && item.DESCRICAO_ELEMENTO_PEP !== itemPepCode
+        ? `${itemPepCode} — ${item.DESCRICAO_ELEMENTO_PEP}`
+        : itemPepCode);
 
     // 1. Parse FINANCEIRO_JSON & FATURAS_JSON entries
     if (item.financeiro.length > 0) {
@@ -989,6 +1477,8 @@ export function buildCashFlowData(
           source: 'MIRO/FI',
           reference: `PO ${item.PEDIDO}`,
           processRef: item.ULTIMO_PROCESSO_IMPORTACAO || '-',
+          elementoPep: itemPepCode,
+          pepDisplayLabel: itemPepLabel,
           partner: item.NOME_FORNECEDOR,
           documentNumber: `MIRO ${fin.MIRO_BELNR || matchingFatura?.MIRO_BELNR || '-'} / FI ${fin.FI_BELNR}`,
           issueDate: matchingFatura?.BLDAT || item.DATA_ULTIMA_MIRO || item.DATA_PEDIDO,
@@ -1015,6 +1505,8 @@ export function buildCashFlowData(
           source: 'MIRO/FI',
           reference: `PO ${item.PEDIDO}`,
           processRef: item.ULTIMO_PROCESSO_IMPORTACAO || '-',
+          elementoPep: itemPepCode,
+          pepDisplayLabel: itemPepLabel,
           partner: item.NOME_FORNECEDOR,
           documentNumber: `MIRO ${fat.MIRO_BELNR}`,
           issueDate: fat.BLDAT || fat.BUDAT || item.DATA_PEDIDO,
@@ -1037,6 +1529,8 @@ export function buildCashFlowData(
         source: 'MIRO/FI',
         reference: `PO ${item.PEDIDO}`,
         processRef: item.ULTIMO_PROCESSO_IMPORTACAO || '-',
+        elementoPep: itemPepCode,
+        pepDisplayLabel: itemPepLabel,
         partner: item.NOME_FORNECEDOR,
         documentNumber: 'PROJEÇÃO CONTRATUAL',
         issueDate: item.DATA_PEDIDO,
@@ -1055,12 +1549,31 @@ export function buildCashFlowData(
   // 2. Add Logistics & Customs Clearance cash flow lines per MFX process
   for (const proc of processes) {
     const baseDate = proc.items[0]?.FUP_DATA_PRESENCA_CARGA || proc.items[0]?.ETA || proc.items[0]?.DATA_ENTREGA_PREVISTA || '';
+    const procPepCodes = Array.from(
+      new Set(
+        proc.items
+          .map(
+            (i) =>
+              i.ELEMENTO_PEP ||
+              i.projectCode ||
+              i.ELEMENTO_PEP_INTERNO ||
+              i.DESCRICAO_ELEMENTO_PEP ||
+              'SEM ELEMENTO PEP'
+          )
+          .filter(Boolean)
+      )
+    );
+    const procPepCode = procPepCodes.join(' / ') || 'SEM ELEMENTO PEP';
+    const procPepLabel = proc.linha && proc.linha !== '-' ? proc.linha : procPepCode;
+
     if (proc.freightTotal > 0) {
       entries.push({
         id: `LOG-FREIGHT-${proc.ref}`,
         source: 'LOGISTICS',
         reference: proc.ref,
         processRef: proc.ref,
+        elementoPep: procPepCode,
+        pepDisplayLabel: procPepLabel,
         partner: proc.agenteCarga !== '-' ? proc.agenteCarga : 'Agente de Carga',
         documentNumber: proc.blAwb !== '-' ? `BL/AWB ${proc.blAwb}` : 'FRETE INTL',
         issueDate: proc.items[0]?.ETD || baseDate,
@@ -1081,6 +1594,8 @@ export function buildCashFlowData(
         source: 'LOGISTICS',
         reference: proc.ref,
         processRef: proc.ref,
+        elementoPep: procPepCode,
+        pepDisplayLabel: procPepLabel,
         partner: `${proc.broker} / ${proc.terminal !== '-' ? proc.terminal : 'Terminal'}`,
         documentNumber: proc.diNum !== '-' ? `DI ${proc.diNum}` : 'NUMERÁRIO',
         issueDate: proc.items[0]?.FUP_DATA_PRESENCA_CARGA || baseDate,
@@ -1100,6 +1615,8 @@ export function buildCashFlowData(
         source: 'CUSTOMS/TAXES',
         reference: proc.ref,
         processRef: proc.ref,
+        elementoPep: procPepCode,
+        pepDisplayLabel: procPepLabel,
         partner: 'Receita Federal / SEFAZ',
         documentNumber: proc.diNum !== '-' ? `DI ${proc.diNum}` : 'TRIBUTOS IMP.',
         issueDate: proc.items[0]?.DATA_DI || baseDate,
@@ -1696,7 +2213,11 @@ export function buildMaterialAnalytics(
       new Set(groupItems.map((i) => i.NOME_FORNECEDOR).filter(Boolean))
     );
     const pepProjects = Array.from(
-      new Set(groupItems.map((i) => i.DESCRICAO_ELEMENTO_PEP || i.ELEMENTO_PEP_INTERNO).filter(Boolean))
+      new Set(
+        groupItems
+          .map((i) => i.projectDisplayLabel || i.ELEMENTO_PEP || i.DESCRICAO_ELEMENTO_PEP || i.ELEMENTO_PEP_INTERNO)
+          .filter(Boolean)
+      )
     );
     const ncmSet = Array.from(
       new Set(
@@ -3032,8 +3553,13 @@ export function buildNumerarioAnalysis(
       const ncms =
         Array.from(new Set(poItems.map((i) => i.FUP_NCMS).filter(Boolean))).join(', ') || 'SEM NCM';
       const pepProject =
-        Array.from(new Set(poItems.map((i) => i.DESCRICAO_ELEMENTO_PEP).filter(Boolean))).join(' / ') ||
-        '-';
+        Array.from(
+          new Set(
+            poItems
+              .map((i) => i.projectDisplayLabel || i.ELEMENTO_PEP || i.DESCRICAO_ELEMENTO_PEP)
+              .filter(Boolean)
+          )
+        ).join(' / ') || '-';
       const modal =
         primary.FUP_TIPO_EMBARQUE === 'A'
           ? 'AÉREO'
@@ -4221,9 +4747,15 @@ export function buildComexChartsAnalytics(
   const clearanceSamples: number[] = [];
   const clearanceByProcess = processes.map((p) => {
     const first = p.items[0];
-    const presencaIso = first?.FUP_DATA_PRESENCA_CARGA || '';
-    const diIso = first?.DATA_DI || '';
-    const desIso = first?.DATA_DESEMBARACO || '';
+    const procJson = findProcessJsonForRef(first?.processos, p.ref);
+    const presencaIso =
+      cleanValidIsoDate(first?.FUP_DATA_PRESENCA_CARGA) ||
+      cleanValidIsoDate(procJson.DATA_PRES_CARGA);
+    const diIso =
+      cleanValidIsoDate(first?.DATA_DI) || cleanValidIsoDate(procJson.DT_DI);
+    const desIso =
+      cleanValidIsoDate(first?.DATA_DESEMBARACO) ||
+      cleanValidIsoDate(procJson.DT_DESEMBARACO);
 
     const isCleared = Boolean(desIso);
     const presenceToDiDays =
@@ -4277,13 +4809,17 @@ export function buildComexChartsAnalytics(
 
   const nfByProcess = processes.map((p) => {
     const first = p.items[0];
-    const procJson = first?.processos[0] || {};
-    const desIso = first?.DATA_DESEMBARACO || '';
+    const procJson = findProcessJsonForRef(first?.processos, p.ref);
+    const desIso =
+      cleanValidIsoDate(first?.DATA_DESEMBARACO) ||
+      cleanValidIsoDate(procJson.DT_DESEMBARACO);
     const nfOrRecIso =
-      procJson.DT_NF ||
-      procJson.DATA_NF ||
-      first?.DATA_ENTREGA_MFX ||
-      first?.ULTIMA_DATA_RECEBIMENTO ||
+      cleanValidIsoDate(procJson.DATA_NF_ENTRADA) ||
+      cleanValidIsoDate(procJson.NF_DATA_CRIACAO) ||
+      cleanValidIsoDate(procJson.DT_NF) ||
+      cleanValidIsoDate(procJson.DATA_NF) ||
+      cleanValidIsoDate(first?.DATA_ENTREGA_MFX) ||
+      cleanValidIsoDate(first?.ULTIMA_DATA_RECEBIMENTO) ||
       '';
     const hasNfIssued =
       (p.nfNum && p.nfNum !== '-') ||
@@ -4532,11 +5068,15 @@ export function buildComexChartsAnalytics(
       fullTaxFobBrl += fobBrl;
     }
 
-    const pepCode = item.ELEMENTO_PEP_INTERNO || 'GERAL';
-    const pepDesc = item.DESCRICAO_ELEMENTO_PEP || pepCode;
+    const pepCode = item.ELEMENTO_PEP || item.projectCode || item.ELEMENTO_PEP_INTERNO || 'SEM ELEMENTO PEP';
+    const pepDesc = item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || pepCode;
+    const rawLabel =
+      pepCode !== 'SEM ELEMENTO PEP' && pepDesc && pepDesc !== pepCode
+        ? `${pepCode} — ${pepDesc}`
+        : pepCode;
     const entry = pepMap.get(pepCode) || {
       pepCode,
-      pepLabel: pepDesc.length > 22 ? pepDesc.slice(0, 22) : pepDesc,
+      pepLabel: rawLabel.length > 26 ? rawLabel.slice(0, 26) : rawLabel,
       drawbackBrl: 0,
       fullTaxBrl: 0,
       orderedQty: 0,
@@ -4822,8 +5362,8 @@ export function buildDrawbackAnalytics(
   for (const group of itemGroups.values()) {
     const { itemKey, acNumber, matKey, rows } = group;
     const first = rows[0];
-    const pepDesc = first.DESCRICAO_ELEMENTO_PEP || 'GERAL / SEM ELEMENTO PEP';
-    const pepCode = first.ELEMENTO_PEP_INTERNO || '-';
+    const pepCode = first.ELEMENTO_PEP || first.projectCode || first.ELEMENTO_PEP_INTERNO || 'SEM ELEMENTO PEP';
+    const pepDesc = first.DESCRICAO_ELEMENTO_PEP || first.projectDescription || pepCode;
     const matrixRowKey = `${pepCode}::${pepDesc}::${matKey}`;
 
     let qtdOrderedTotal = 0;
@@ -4838,7 +5378,9 @@ export function buildDrawbackAnalytics(
     const procSet = new Set<string>();
 
     for (const r of rows) {
-      if (r.DESCRICAO_ELEMENTO_PEP) pepSet.add(r.DESCRICAO_ELEMENTO_PEP);
+      if (r.projectDisplayLabel) pepSet.add(r.projectDisplayLabel);
+      else if (r.ELEMENTO_PEP) pepSet.add(r.ELEMENTO_PEP);
+      else if (r.DESCRICAO_ELEMENTO_PEP) pepSet.add(r.DESCRICAO_ELEMENTO_PEP);
       else if (r.ELEMENTO_PEP_INTERNO) pepSet.add(r.ELEMENTO_PEP_INTERNO);
       if (r.PEDIDO) poSet.add(r.PEDIDO);
       if (r.ULTIMO_PROCESSO_IMPORTACAO) procSet.add(r.ULTIMO_PROCESSO_IMPORTACAO);
@@ -5141,7 +5683,11 @@ export function buildDrawbackAnalytics(
         (r.MATERIAL || '-') === item.materialCode ||
         r.DESCRICAO_MATERIAL === item.descPt
     );
-    const pepCode = matchingRow?.ELEMENTO_PEP_INTERNO || '-';
+    const pepCode =
+      matchingRow?.ELEMENTO_PEP ||
+      matchingRow?.projectCode ||
+      matchingRow?.ELEMENTO_PEP_INTERNO ||
+      '-';
 
     for (const pepDesc of peps) {
       let entry = pepMap.get(pepDesc);

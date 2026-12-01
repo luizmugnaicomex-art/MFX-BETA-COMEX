@@ -58,6 +58,7 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
   onSelectProcessRef,
 }) => {
   const { lang, tr, fmt } = useI18n();
+  const [statusFilter, setStatusFilter] = useState<ShipmentOperationalStatus | 'ALL'>('ALL');
   const [visibleGroups, setVisibleGroups] = useState<Record<GroupKey, boolean>>({
     IDENTIFICATION: true,
     PROCESSO: true,
@@ -67,6 +68,25 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
     ESTADIA: true,
     CUSTOS: true,
   });
+
+  const statusCounts = useMemo(() => {
+    const counts: Record<ShipmentOperationalStatus, number> = {
+      'AG. PRONTIDAO DA CARGA': 0,
+      'EM TRÂNSITO': 0,
+      'AG. DESEMBARAÇO': 0,
+      'PARADO AG. DRAWBACK': 0,
+      ENTREGUE: 0,
+    };
+    for (const p of processes) {
+      counts[p.status] = (counts[p.status] || 0) + 1;
+    }
+    return counts;
+  }, [processes]);
+
+  const displayedProcesses = useMemo(() => {
+    if (statusFilter === 'ALL') return processes;
+    return processes.filter((p) => p.status === statusFilter);
+  }, [processes, statusFilter]);
 
   const activeProcess = useMemo(
     () => processes.find((p) => p.ref === selectedProcessRef) || null,
@@ -120,46 +140,90 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Toolbar: Column Group Toggles + Export Excel */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-1.5">
+      {/* Toolbar: Column Group Toggles + Status Summary Pills + Export Excel */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div className="flex flex-wrap items-center gap-1.5">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
+              {tr.shipments.stageGroups}
+            </span>
+            {GROUP_KEYS.map((key) => {
+              const active = visibleGroups[key];
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => toggleGroup(key)}
+                  disabled={key === 'IDENTIFICATION'}
+                  className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                    active
+                      ? 'bg-slate-900 text-white border-slate-900 dark:bg-cyan-500/15 dark:text-cyan-200 dark:border-cyan-500/35'
+                      : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-950 dark:text-slate-500 dark:border-slate-800'
+                  } ${key === 'IDENTIFICATION' ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
+                >
+                  {active ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
+                  {tr.shipments.groupShort[key]}
+                </button>
+              );
+            })}
+          </div>
+
+          <button
+            type="button"
+            onClick={() => exportShipmentsWorkbook(displayedProcesses)}
+            className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            <Download className="w-3.5 h-3.5" />
+            {tr.shipments.exportBtn}
+          </button>
+        </div>
+
+        {/* Shipment Operational Status Filter Bar */}
+        <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100 dark:border-slate-800/80">
           <span className="text-xs font-medium text-slate-500 dark:text-slate-400 mr-1">
-            {tr.shipments.stageGroups}
+            {tr.shipments.cols.status}:
           </span>
-          {GROUP_KEYS.map((key) => {
-            const active = visibleGroups[key];
+          <button
+            type="button"
+            onClick={() => setStatusFilter('ALL')}
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
+              statusFilter === 'ALL'
+                ? 'bg-cyan-600 text-white border-cyan-600 shadow-2xs'
+                : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+            }`}
+          >
+            <span>{tr.app.allStatus}</span>
+            <span className="font-mono tabular-nums px-1.5 py-0.2 rounded bg-black/10 dark:bg-white/10 text-[10px]">
+              {processes.length}
+            </span>
+          </button>
+          {STATUS_OPTIONS.map((st) => {
+            const active = statusFilter === st;
+            const count = statusCounts[st] || 0;
             return (
               <button
-                key={key}
+                key={st}
                 type="button"
-                onClick={() => toggleGroup(key)}
-                disabled={key === 'IDENTIFICATION'}
-                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 ${
+                onClick={() => setStatusFilter(active ? 'ALL' : st)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-semibold rounded-lg border transition-colors whitespace-nowrap cursor-pointer ${
                   active
-                    ? 'bg-slate-900 text-white border-slate-900 dark:bg-cyan-500/15 dark:text-cyan-200 dark:border-cyan-500/35'
-                    : 'bg-slate-100 text-slate-500 border-slate-200 dark:bg-slate-950 dark:text-slate-500 dark:border-slate-800'
-                } ${key === 'IDENTIFICATION' ? 'opacity-80 cursor-default' : 'cursor-pointer'}`}
+                    ? 'bg-cyan-600 text-white border-cyan-600 shadow-2xs'
+                    : 'bg-slate-50 dark:bg-slate-950 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:bg-slate-100 dark:hover:bg-slate-800'
+                }`}
               >
-                {active ? <Eye className="w-3 h-3" /> : <EyeOff className="w-3 h-3" />}
-                {tr.shipments.groupShort[key]}
+                <span>{translateShipmentStatus(st, lang)}</span>
+                <span className="font-mono tabular-nums px-1.5 py-0.2 rounded bg-black/10 dark:bg-white/10 text-[10px]">
+                  {count}
+                </span>
               </button>
             );
           })}
         </div>
-
-        <button
-          type="button"
-          onClick={() => exportShipmentsWorkbook(processes)}
-          className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {tr.shipments.exportBtn}
-        </button>
       </div>
 
       {/* Exact Multi-Header Replicated Workbench Table */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        {processes.length === 0 ? (
+        {displayedProcesses.length === 0 ? (
           <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
             {tr.shipments.emptyState}
           </div>
@@ -325,7 +389,7 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
               </thead>
 
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 whitespace-nowrap">
-                {processes.map((p) => (
+                {displayedProcesses.map((p) => (
                   <tr
                     key={p.ref}
                     onClick={() => openProcessDrawer(p)}
@@ -347,7 +411,11 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
                           </button>
                         </td>
                         <td className="py-2 px-2.5">{p.exporter}</td>
-                        <td className="py-2 px-2.5">{p.linha}</td>
+                        <td className="py-2 px-2.5">
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md font-mono font-bold text-[10px] bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25">
+                            {p.linha}
+                          </span>
+                        </td>
                         <td className="py-2 px-2.5 font-mono">{p.pi}</td>
                         <td className="py-2 px-2.5 font-mono">{p.poList}</td>
                         <td className="py-2 px-2.5 font-mono border-r border-slate-200 dark:border-slate-800">{p.ac}</td>
@@ -520,6 +588,7 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
                   <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
                     <tr>
                       <th className="py-2 px-3">{tr.shipments.poItemCol}</th>
+                      <th className="py-2 px-3">ELEMENTO PEP</th>
                       <th className="py-2 px-3">{tr.shipments.materialCol}</th>
                       <th className="py-2 px-3">{tr.shipments.ncmCol}</th>
                       <th className="py-2 px-3 text-right">{tr.shipments.qtyCol}</th>
@@ -527,22 +596,36 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                    {activeProcess.items.map((it) => (
-                      <tr key={it.id}>
-                        <td className="py-2 px-3 font-mono">{it.PEDIDO}/{it.ITEM_PEDIDO}</td>
-                        <td className="py-2 px-3">
-                          <div className="font-mono text-[11px] text-slate-500">{it.MATERIAL}</div>
-                          <div className="text-slate-900 dark:text-slate-100">{it.DESCRICAO_MATERIAL}</div>
-                        </td>
-                        <td className="py-2 px-3 font-mono">{it.FUP_NCMS}</td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums">
-                          {formatNumber(it.QUANTIDADE_PEDIDA, 0)} {it.UNIDADE}
-                        </td>
-                        <td className="py-2 px-3 text-right font-mono tabular-nums">
-                          {formatCurrency(it.VALOR_LIQUIDO, it.MOEDA)}
-                        </td>
-                      </tr>
-                    ))}
+                    {activeProcess.items.map((it) => {
+                      const itemPep = it.ELEMENTO_PEP || it.projectCode || it.ELEMENTO_PEP_INTERNO || 'SEM ELEMENTO PEP';
+                      const itemPepDesc = it.DESCRICAO_ELEMENTO_PEP || it.projectDescription || '';
+                      return (
+                        <tr key={it.id}>
+                          <td className="py-2 px-3 font-mono">{it.PEDIDO}/{it.ITEM_PEDIDO}</td>
+                          <td className="py-2 px-3">
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono font-bold text-[10px] bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25">
+                              {itemPep}
+                            </span>
+                            {itemPepDesc && itemPepDesc !== itemPep && (
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
+                                {itemPepDesc}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-2 px-3">
+                            <div className="font-mono text-[11px] text-slate-500">{it.MATERIAL}</div>
+                            <div className="text-slate-900 dark:text-slate-100">{it.DESCRICAO_MATERIAL}</div>
+                          </td>
+                          <td className="py-2 px-3 font-mono">{it.FUP_NCMS}</td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {formatNumber(it.QUANTIDADE_PEDIDA, 0)} {it.UNIDADE}
+                          </td>
+                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                            {formatCurrency(it.VALOR_LIQUIDO, it.MOEDA)}
+                          </td>
+                        </tr>
+                      );
+                    })}
                   </tbody>
                 </table>
               </div>

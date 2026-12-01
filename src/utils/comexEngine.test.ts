@@ -1,10 +1,14 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  cleanValidIsoDate,
+  computeAuditReceiptStatus,
   formatAtoConcessorio,
+  formatDateBr,
   normalizeFupRow,
   normalizeNcmList,
   parseExcelDate,
+  sanitizeHydratedFupRows,
   stripLeadingZeros,
 } from './sapParser';
 import {
@@ -22,6 +26,7 @@ import {
   detectSimilarMaterials,
   extractAvailableYears,
   filterFupItems,
+  inferShipmentStatus,
   parseContainerCounts,
   resolveItemFilterDate,
 } from './comexEngine';
@@ -156,8 +161,9 @@ test('buildOrderStatusMatrix generates unique sectionKey and rowKey when PEP des
   assert.equal(sectionKeys.size, 2);
   const rowKeys = new Set(matrix.sections.flatMap((s) => s.materials.map((m) => m.rowKey)));
   assert.equal(rowKeys.size, 2);
-  assert.equal(matrix.sections[0].materials[0].elementoPep, 'QUICK COUPLING');
+  assert.equal(matrix.sections[0].materials[0].elementoPep, 'PEP-0100-QC - QUICK COUPLING');
   assert.equal(matrix.sections[0].materials[0].elementoPepCode, 'PEP-0100-QC');
+  assert.equal(matrix.sections[0].label, 'PEP-0100-QC - QUICK COUPLING');
 });
 
 test('parseContainerCounts parses multiplier container strings and computeDirectorChartMetrics aggregates KPIs', () => {
@@ -944,6 +950,386 @@ test('buildDrawbackAnalytics computes AC summaries, real available balance (Auth
   assert.ok(updatedAnalytics.pepTraceability.length >= 4);
 });
 
+test('parseExcelDate, cleanValidIsoDate, formatDateBr, and inferShipmentStatus reject SAP 00000000 empty dates and accurately classify all 5 shipment statuses from PROCESSOS_JSON', () => {
+  // 1. Empty SAP DATS values must never parse into truthy "0000-00-00"
+  assert.equal(parseExcelDate('00000000'), '');
+  assert.equal(parseExcelDate('0000-00-00'), '');
+  assert.equal(parseExcelDate('00/00/0000'), '');
+  assert.equal(parseExcelDate('00.00.0000'), '');
+  assert.equal(parseExcelDate('0'), '');
+  assert.equal(parseExcelDate(0), '');
+  assert.equal(cleanValidIsoDate('0000-00-00'), '');
+  assert.equal(formatDateBr('00000000'), '-');
+  assert.equal(formatDateBr('0000-00-00'), '-');
+  assert.equal(parseExcelDate('20260210'), '2026-02-10');
+  assert.equal(formatDateBr('20260210'), '10/02/2026');
 
+  // 2. Open PO with QUANTIDADE_PENDENTE > 0, DATA_ENTREGA_MFX = "00000000", and an older partial receipt ULTIMA_DATA_RECEBIMENTO
+  // must NOT be falsely marked ENTREGUE when the current process is still in transit
+  const inTransitPartialPo = normalizeFupRow(
+    {
+      PEDIDO: '4500009001',
+      ITEM_PEDIDO: '10',
+      NOME_FORNECEDOR: 'ARROW SWITZERLAND AG',
+      QUANTIDADE_PEDIDA: 1000,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 400,
+      QUANTIDADE_PENDENTE: 600,
+      ULTIMA_DATA_RECEBIMENTO: '20260115',
+      DATA_ENTREGA_MFX: '00000000',
+      ULTIMO_PROCESSO_IMPORTACAO: 'MFX-00157/26',
+      PROCESSOS_JSON: JSON.stringify([
+        {
+          NUM_PROCESSO: 'MFX-00157/26',
+          CONHECIMENTO_EMBARQUE: 'SWISS-BL-991',
+          DT_CONFIRM_EMBARQUE: '20261002',
+          DT_PREV_CHEG_NAV: '20261026',
+          DATA_PRES_CARGA: '00000000',
+          DT_DESEMBARACO: '00000000',
+          DATA_ENTREGA_MFX: '00000000',
+          DOCNUM: '0000000000',
+        },
+      ]),
+    },
+    0
+  );
+  assert.equal(inTransitPartialPo.DATA_ENTREGA_MFX, '');
+  assert.equal(inTransitPartialPo.ETD, '2026-10-02');
+  assert.equal(inTransitPartialPo.ETA, '2026-10-26');
+  assert.equal(inferShipmentStatus([inTransitPartialPo], 'MFX-00157/26'), 'EM TRÂNSITO');
 
+  // 3. Shipment with ARMAZENAGEM > 0 and DATA_PRES_CARGA in PROCESSOS_JSON while PO is still open (QUANTIDADE_PENDENTE > 0)
+  // must be classified as AG. DESEMBARAÇO instead of falling backwards to EM TRÂNSITO
+  const atCustomsWithStorage = normalizeFupRow(
+    {
+      PEDIDO: '4500009002',
+      ITEM_PEDIDO: '10',
+      NOME_FORNECEDOR: 'TRATOS CAVI SPA',
+      FUP_NCMS: '85446000',
+      FUP_ATO_CONCESSORIO: '20260037400',
+      QUANTIDADE_PEDIDA: 500,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 0,
+      QUANTIDADE_PENDENTE: 500,
+      ULTIMA_DATA_RECEBIMENTO: '00000000',
+      ULTIMO_PROCESSO_IMPORTACAO: 'MFX-00001/26',
+      FUP_VALOR_ADUANEIRO: 616563.08,
+      FUP_VALOR_MERCADORIA: 616271.1,
+      VALOR_LIQUIDO: 128001.09,
+      MOEDA: 'USD',
+      PROCESSOS_JSON: JSON.stringify([
+        {
+          NUM_PROCESSO: 'MFX-00001/26',
+          CONHECIMENTO_EMBARQUE: 'MEDU8821902',
+          ARMAZENAGEM: '3951.59',
+          DATA_PRES_CARGA: '20260131',
+          NUM_DI: '26/0246304-2',
+          DT_DI: '20260210',
+          CANAL_PARAMETRIZ: 'VD',
+          DT_DESEMBARACO: '20260210',
+          DATA_ENTREGA_MFX: '00000000',
+          DOCNUM: '0000000000',
+        },
+      ]),
+    },
+    1
+  );
+  assert.equal(atCustomsWithStorage.FUP_DATA_PRESENCA_CARGA, '2026-01-31');
+  assert.equal(atCustomsWithStorage.DATA_DESEMBARACO, '2026-02-10');
+  assert.equal(atCustomsWithStorage.NUM_DI, '26/0246304-2');
+  assert.equal(atCustomsWithStorage.FUP_CANAL_PARAMETRIZACAO, 'VD');
+  assert.equal(atCustomsWithStorage.FUP_ARMAZENAGEM_PROCESSO, 3951.59);
+  assert.equal(inferShipmentStatus([atCustomsWithStorage], 'MFX-00001/26'), 'AG. DESEMBARAÇO');
+
+  // 4. Shipment with completed PO receipt, DT_DESEMBARACO, and DOCNUM NF in PROCESSOS_JSON (even with DATA_ENTREGA_MFX = "00000000") is ENTREGUE
+  const completedWithNfInJson = normalizeFupRow(
+    {
+      PEDIDO: '4500009003',
+      ITEM_PEDIDO: '10',
+      NOME_FORNECEDOR: 'TRATOS CAVI SPA',
+      QUANTIDADE_PEDIDA: 200,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 200,
+      QUANTIDADE_PENDENTE: 0,
+      ULTIMO_PROCESSO_IMPORTACAO: 'MFX-00043/26',
+      PROCESSOS_JSON: JSON.stringify([
+        {
+          NUM_PROCESSO: 'MFX-00043/26',
+          CONHECIMENTO_EMBARQUE: '05758486993',
+          ARMAZENAGEM: '277.98',
+          DATA_PRES_CARGA: '20260131',
+          NUM_DI: '26/0246304-2',
+          DT_DI: '20260210',
+          CANAL_PARAMETRIZ: 'VD',
+          DT_DESEMBARACO: '20260210',
+          DOCNUM: '000003964',
+          NF_DATA_CRIACAO: '20260213',
+          DATA_ENTREGA_MFX: '00000000',
+        },
+      ]),
+    },
+    2
+  );
+  assert.equal(inferShipmentStatus([completedWithNfInJson], 'MFX-00043/26'), 'ENTREGUE');
+
+  // 5. sanitizeHydratedFupRows cleans cached "0000-00-00" dates and filterFupItems supports SHIPMENT:: status filtering
+  const dirtyCached = [{ ...inTransitPartialPo, DATA_ENTREGA_MFX: '0000-00-00' }];
+  const cleaned = sanitizeHydratedFupRows(dirtyCached);
+  assert.equal(cleaned[0].DATA_ENTREGA_MFX, '');
+
+  const allThree = [inTransitPartialPo, atCustomsWithStorage, completedWithNfInJson];
+  const onlyInTransit = filterFupItems(allThree, {
+    ...BASE_FILTERS,
+    status: 'SHIPMENT::EM TRÂNSITO',
+  });
+  assert.equal(onlyInTransit.length, 1);
+  assert.equal(onlyInTransit[0].ULTIMO_PROCESSO_IMPORTACAO, 'MFX-00157/26');
+
+  const onlyClearance = filterFupItems(allThree, {
+    ...BASE_FILTERS,
+    status: 'SHIPMENT::AG. DESEMBARAÇO',
+  });
+  assert.equal(onlyClearance.length, 1);
+  assert.equal(onlyClearance[0].ULTIMO_PROCESSO_IMPORTACAO, 'MFX-00001/26');
+});
+
+test('ELEMENTO PEP (Column FM) primary project number extraction, fallback, filtering, matrix grouping, and cash flow attribution', () => {
+  // 1. Exact header "ELEMENTO PEP" and fallback "ELEMENTO_PEP"
+  const rowWithPep = normalizeFupRow(
+    {
+      PEDIDO: '4500010001',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '70001001',
+      DESCRICAO_MATERIAL: 'VALVULA SUBSEA 10K',
+      'ELEMENTO PEP': '  PVP-2024-0003  ',
+      DESCRICAO_ELEMENTO_PEP: 'WEATHERFORD - DPR 10K II',
+      ELEMENTO_PEP_INTERNO: 'PEP-WFT-10K',
+      QUANTIDADE_PEDIDA: 10,
+      QUANTIDADE_PENDENTE: 4,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 6,
+      VALOR_LIQUIDO: 50000,
+      MOEDA: 'USD',
+      ULTIMO_PROCESSO_IMPORTACAO: 'MFX-00901/26',
+    },
+    0
+  );
+  assert.equal(rowWithPep.ELEMENTO_PEP, 'PVP-2024-0003');
+  assert.equal(rowWithPep.projectCode, 'PVP-2024-0003');
+  assert.equal(rowWithPep.projectDescription, 'WEATHERFORD - DPR 10K II');
+  assert.equal(rowWithPep.projectDisplayLabel, 'PVP-2024-0003 — WEATHERFORD - DPR 10K II');
+
+  // 2. Empty ELEMENTO PEP and no internal/description normalizes to "SEM ELEMENTO PEP"
+  const rowWithoutPep = normalizeFupRow(
+    {
+      PEDIDO: '4500010002',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '70001002',
+      DESCRICAO_MATERIAL: 'FLANGE CEGO',
+      'ELEMENTO PEP': '   ',
+      QUANTIDADE_PEDIDA: 5,
+      QUANTIDADE_PENDENTE: 5,
+      VALOR_LIQUIDO: 1000,
+      MOEDA: 'EUR',
+    },
+    1
+  );
+  assert.equal(rowWithoutPep.ELEMENTO_PEP, 'SEM ELEMENTO PEP');
+  assert.equal(rowWithoutPep.projectCode, 'SEM ELEMENTO PEP');
+  assert.equal(rowWithoutPep.projectDisplayLabel, 'SEM ELEMENTO PEP');
+
+  // 3. Filtering by ELEMENTO PEP (Project Number) or DESCRICAO_ELEMENTO_PEP
+  const byCode = filterFupItems([rowWithPep, rowWithoutPep], {
+    ...BASE_FILTERS,
+    pep: 'PVP-2024-0003',
+  });
+  assert.equal(byCode.length, 1);
+  assert.equal(byCode[0].PEDIDO, '4500010001');
+
+  const byDesc = filterFupItems([rowWithPep, rowWithoutPep], {
+    ...BASE_FILTERS,
+    pep: 'WEATHERFORD - DPR 10K II',
+  });
+  assert.equal(byDesc.length, 1);
+
+  // 4. Shipments Linha column & Order Status Matrix Section Header & Cash Flow ELEMENTO PEP
+  const procs = buildShipmentProcesses([rowWithPep], {});
+  assert.equal(procs[0].linha, 'PVP-2024-0003 - WEATHERFORD - DPR 10K II');
+
+  const matrix = buildOrderStatusMatrix([rowWithPep], {});
+  assert.equal(matrix.sections[0].pepCode, 'PVP-2024-0003');
+  assert.equal(matrix.sections[0].label, 'PVP-2024-0003 - WEATHERFORD - DPR 10K II');
+  assert.equal(
+    matrix.sections[0].materials[0].elementoPep,
+    'PVP-2024-0003 - WEATHERFORD - DPR 10K II'
+  );
+
+  const cashFlow = buildCashFlowData([rowWithPep], procs);
+  assert.ok(cashFlow.length > 0);
+  assert.equal(cashFlow[0].elementoPep, 'PVP-2024-0003');
+  assert.equal(cashFlow[0].pepDisplayLabel, 'PVP-2024-0003 — WEATHERFORD - DPR 10K II');
+});
+
+test('SAP Receipt & Ghost Order Audit (MIGO / MIRO / DI Cross-Check) accurately classifies all 5 auditReceiptStatus rules, sapHygieneAudit KPIs, and OrderStatusMatrix fields', () => {
+  // 1. Confirmed Received (MIGO) -> STATUS_MIGO = "RECEBIDO" or "RECEBIDO ACIMA DO PEDIDO"
+  const receivedMigo = normalizeFupRow(
+    {
+      PEDIDO: '4500020001',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '80001001',
+      DESCRICAO_MATERIAL: 'CABO RECEBIDO MIGO',
+      STATUS_MIGO: 'RECEBIDO',
+      STATUS_MIRO: 'COM MIRO',
+      ULTIMA_DATA_RECEBIMENTO: '2026-03-10',
+      DATA_DESEMBARACO: '2026-03-05',
+      QUANTIDADE_PEDIDA: 100,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 100,
+      QUANTIDADE_PENDENTE: 0,
+    },
+    0
+  );
+  assert.equal(receivedMigo.auditReceiptStatus, 'Confirmed Received (MIGO)');
+  assert.equal(receivedMigo.ULTIMA_DATA_RECEBIMENTO, '2026-03-10');
+
+  const overReceivedMigo = computeAuditReceiptStatus({
+    statusMigo: 'RECEBIDO ACIMA DO PEDIDO',
+    statusMiro: 'COM MIRO',
+    dataDesembaraco: '2026-03-05',
+    elikz: '',
+  });
+  assert.equal(overReceivedMigo, 'Confirmed Received (MIGO)');
+
+  // 2. Action Required: Cleared/Invoiced, Missing MIGO -> STATUS_MIGO === "SEM RECEBIMENTO" AND (DATA_DESEMBARACO present OR STATUS_MIRO === "COM MIRO")
+  const clearedMissingMigo = normalizeFupRow(
+    {
+      PEDIDO: '4500020002',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '80001002',
+      DESCRICAO_MATERIAL: 'VALVULA DESEMBARACADA SEM MIGO',
+      STATUS_MIGO: 'SEM RECEBIMENTO',
+      STATUS_MIRO: 'SEM MIRO',
+      DATA_DESEMBARACO: '2026-03-15',
+      QUANTIDADE_PEDIDA: 50,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 0,
+      QUANTIDADE_PENDENTE: 50,
+      VALOR_LIQUIDO: 20000,
+      MOEDA: 'BRL',
+    },
+    1
+  );
+  assert.equal(
+    clearedMissingMigo.auditReceiptStatus,
+    'Action Required: Cleared/Invoiced, Missing MIGO'
+  );
+
+  const miroMissingMigo = normalizeFupRow(
+    {
+      PEDIDO: '4500020003',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '80001003',
+      DESCRICAO_MATERIAL: 'SENSOR COM MIRO SEM MIGO',
+      STATUS_MIGO: 'SEM RECEBIMENTO',
+      STATUS_MIRO: 'COM MIRO',
+      FUP_DOCUMENTOS_MIRO: '5105609912',
+      DATA_DESEMBARACO: '',
+      QUANTIDADE_PEDIDA: 25,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 0,
+      QUANTIDADE_PENDENTE: 25,
+      VALOR_LIQUIDO: 15000,
+      MOEDA: 'BRL',
+    },
+    2
+  );
+  assert.equal(
+    miroMissingMigo.auditReceiptStatus,
+    'Action Required: Cleared/Invoiced, Missing MIGO'
+  );
+
+  // 3. Audit: Closed Without MIGO (ELIKZ = X) -> STATUS_MIGO === "SEM RECEBIMENTO" AND ELIKZ === "X"
+  const closedWithoutMigo = normalizeFupRow(
+    {
+      PEDIDO: '4500020004',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '80001004',
+      DESCRICAO_MATERIAL: 'ITEM FECHADO ELIKZ X SEM MIGO',
+      STATUS_MIGO: 'SEM RECEBIMENTO',
+      STATUS_MIRO: 'SEM MIRO',
+      DATA_DESEMBARACO: '',
+      ELIKZ: 'X',
+      QUANTIDADE_PEDIDA: 10,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 0,
+      QUANTIDADE_PENDENTE: 0,
+    },
+    3
+  );
+  assert.equal(closedWithoutMigo.ELIKZ, 'X');
+  assert.equal(closedWithoutMigo.auditReceiptStatus, 'Audit: Closed Without MIGO (ELIKZ = X)');
+
+  // 4. Partial Receipt (Open Balance) -> STATUS_MIGO === "RECEBIMENTO PARCIAL"
+  const partialReceipt = normalizeFupRow(
+    {
+      PEDIDO: '4500020005',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '80001005',
+      DESCRICAO_MATERIAL: 'TUBO INOX PARCIAL',
+      STATUS_MIGO: 'RECEBIMENTO PARCIAL',
+      STATUS_MIRO: 'COM MIRO',
+      ULTIMA_DATA_RECEBIMENTO: '2026-04-02',
+      QUANTIDADE_PEDIDA: 100,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 40,
+      QUANTIDADE_PENDENTE: 60,
+    },
+    4
+  );
+  assert.equal(partialReceipt.auditReceiptStatus, 'Partial Receipt (Open Balance)');
+
+  // 5. True Open / Pending Shipment -> STATUS_MIGO === "SEM RECEBIMENTO", no DATA_DESEMBARACO, STATUS_MIRO === "SEM MIRO", ELIKZ !== "X"
+  const trueOpen = normalizeFupRow(
+    {
+      PEDIDO: '4500020006',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '80001006',
+      DESCRICAO_MATERIAL: 'CONECTOR PENDENTE REAL',
+      STATUS_MIGO: 'SEM RECEBIMENTO',
+      STATUS_MIRO: 'SEM MIRO',
+      DATA_DESEMBARACO: '',
+      ELIKZ: '',
+      QUANTIDADE_PEDIDA: 80,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 0,
+      QUANTIDADE_PENDENTE: 80,
+    },
+    5
+  );
+  assert.equal(trueOpen.auditReceiptStatus, 'True Open / Pending Shipment');
+
+  // Verify Executive KPIs sapHygieneAudit aggregation
+  const allAuditItems = [
+    receivedMigo,
+    clearedMissingMigo,
+    miroMissingMigo,
+    closedWithoutMigo,
+    partialReceipt,
+    trueOpen,
+  ];
+  const kpis = computeExecutiveKpis(allAuditItems, []);
+  assert.equal(kpis.sapHygieneAudit.confirmedReceivedCount, 1);
+  assert.equal(kpis.sapHygieneAudit.missingMigoTotalCount, 2);
+  assert.equal(kpis.sapHygieneAudit.missingMigoPoCount, 2);
+  assert.equal(kpis.sapHygieneAudit.clearedMissingMigoCount, 1);
+  assert.equal(kpis.sapHygieneAudit.invoicedMissingMigoCount, 1);
+  assert.equal(kpis.sapHygieneAudit.closedWithoutMigoCount, 1);
+  assert.equal(kpis.sapHygieneAudit.partialReceiptOpenCount, 1);
+  assert.equal(kpis.sapHygieneAudit.trueOpenPendingCount, 1);
+  assert.equal(kpis.sapHygieneAudit.missingMigoValueBrl, 35000);
+
+  // Verify OrderStatusMatrix material row receipt audit fields
+  const matrix = buildOrderStatusMatrix([clearedMissingMigo, partialReceipt], {});
+  const allMatrixMats = matrix.sections.flatMap((s) => s.materials);
+  const matCleared = allMatrixMats.find((m) => m.materialCode === '80001002');
+  assert.ok(matCleared);
+  assert.equal(matCleared.pendingQty, 50);
+  assert.equal(matCleared.statusMigo, 'SEM RECEBIMENTO');
+  assert.equal(matCleared.statusMiro, 'SEM MIRO');
+  assert.equal(matCleared.dataDesembaraco, '2026-03-15');
+  assert.equal(
+    matCleared.auditReceiptStatus,
+    'Action Required: Cleared/Invoiced, Missing MIGO'
+  );
+});
 

@@ -1,4 +1,4 @@
-import React, { useMemo } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
   BarChart,
   Bar,
@@ -22,13 +22,17 @@ import {
   Gauge,
   Layers,
   ShieldAlert,
+  Download,
+  FileCheck2,
+  ClipboardCheck,
 } from 'lucide-react';
-import type { FupItemRow, ShipmentProcessRow } from '../types/comex';
+import type { AuditReceiptStatus, FupItemRow, ShipmentProcessRow } from '../types/comex';
 import {
   computeDirectorChartMetrics,
   computeExecutiveKpis,
   isDrawbackExpectedNcm,
 } from '../utils/comexEngine';
+import { exportPendingOrdersExcel } from '../utils/exportReports';
 import { formatCurrency, formatDateBr, formatNumber } from '../utils/sapParser';
 import {
   CHART_TOOLTIP_ITEM_STYLE,
@@ -99,23 +103,56 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
     [directorMetrics.processPipeline, lang]
   );
 
-  const openPoItems = useMemo(
+  const [auditFilter, setAuditFilter] = useState<
+    | 'ALL_OPEN'
+    | AuditReceiptStatus
+    | 'CLEARED_NO_MIGO'
+    | 'MIRO_NO_MIGO'
+  >('ALL_OPEN');
+
+  const nonDeletedItems = useMemo(
     () =>
-      items
-        .filter((i) => i.LOEKZ !== 'L' && i.STATUS_PRAZO_ENTREGA !== 'ITEM EXCLUIDO' && i.QUANTIDADE_PENDENTE > 0)
-        .sort((a, b) => b.DIAS_ATRASO_ENTREGA - a.DIAS_ATRASO_ENTREGA),
+      items.filter(
+        (i) => i.LOEKZ !== 'L' && i.STATUS_PRAZO_ENTREGA !== 'ITEM EXCLUIDO'
+      ),
     [items]
   );
 
+  const openPoItems = useMemo(
+    () =>
+      nonDeletedItems
+        .filter((i) => i.QUANTIDADE_PENDENTE > 0)
+        .sort((a, b) => b.DIAS_ATRASO_ENTREGA - a.DIAS_ATRASO_ENTREGA),
+    [nonDeletedItems]
+  );
+
+  const displayedAuditItems = useMemo(() => {
+    if (auditFilter === 'ALL_OPEN') return openPoItems;
+    if (auditFilter === 'Confirmed Received (MIGO)' || auditFilter === 'Audit: Closed Without MIGO (ELIKZ = X)') {
+      return nonDeletedItems.filter((i) => i.auditReceiptStatus === auditFilter);
+    }
+    if (auditFilter === 'CLEARED_NO_MIGO') {
+      return openPoItems.filter(
+        (i) => i.STATUS_MIGO === 'SEM RECEBIMENTO' && Boolean(i.DATA_DESEMBARACO)
+      );
+    }
+    if (auditFilter === 'MIRO_NO_MIGO') {
+      return openPoItems.filter(
+        (i) => i.STATUS_MIGO === 'SEM RECEBIMENTO' && i.STATUS_MIRO === 'COM MIRO'
+      );
+    }
+    return openPoItems.filter((i) => i.auditReceiptStatus === auditFilter);
+  }, [auditFilter, openPoItems, nonDeletedItems]);
+
   const openPoChartData = useMemo(
     () =>
-      openPoItems.slice(0, 8).map((i) => ({
+      displayedAuditItems.slice(0, 8).map((i) => ({
         name: `${i.PEDIDO}`,
         supplier: i.NOME_FORNECEDOR.split(' ')[0],
-        pending: i.QUANTIDADE_PENDENTE,
+        pending: i.QUANTIDADE_PENDENTE > 0 ? i.QUANTIDADE_PENDENTE : i.QUANTIDADE_PEDIDA,
         delayed: i.DIAS_ATRASO_ENTREGA > 0,
       })),
-    [openPoItems]
+    [displayedAuditItems]
   );
 
   const drawbackTotal = kpis.drawbackFobBrl + kpis.fullTaxFobBrl;
@@ -753,31 +790,234 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
         </div>
       </div>
 
+      {/* SAP Data Hygiene & Pending MIGO Alert (MIGO / MIRO / DI / ELIKZ Cross-Check) */}
+      <div className="bg-gradient-to-r from-amber-500/10 via-purple-500/10 to-indigo-500/10 dark:from-amber-950/35 dark:via-purple-950/35 dark:to-slate-900 border border-amber-400/40 dark:border-purple-500/35 rounded-2xl p-4 space-y-3.5">
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <span className="w-10 h-10 rounded-xl bg-amber-500/15 dark:bg-purple-500/20 border border-amber-500/30 dark:border-purple-400/30 text-amber-700 dark:text-purple-300 flex items-center justify-center shrink-0">
+              <ClipboardCheck className="w-5 h-5" />
+            </span>
+            <div>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-bold text-slate-900 dark:text-white tracking-tight">
+                  SAP Data Hygiene &amp; Pending MIGO Alert (MIGO / MIRO / DI Cross-Check)
+                </h2>
+                <span className="inline-flex items-center px-2 py-0.5 rounded-md text-[11px] font-mono font-bold bg-amber-500/20 text-amber-800 dark:bg-purple-500/25 dark:text-purple-200 border border-amber-500/35 dark:border-purple-400/40">
+                  {kpis.sapHygieneAudit.missingMigoTotalCount} Open PO Lines Missing MIGO ({kpis.sapHygieneAudit.missingMigoPoCount} POs)
+                </span>
+              </div>
+              <p className="text-xs text-slate-600 dark:text-slate-300 mt-0.5">
+                Separates real supplier shipment delays from internal SAP Warehouse MIGO (<code className="font-mono">101</code>) &amp; PO closure (<code className="font-mono">ELIKZ</code>) cleanup tasks where Customs Clearance (<code className="font-mono">DATA_DESEMBARACO</code>) or Finance MIRO (<code className="font-mono">COM MIRO</code>) is already posted.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-mono tabular-nums">
+            <div className="px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-amber-300/70 dark:border-amber-500/30">
+              <span className="text-slate-500 dark:text-slate-400">Cleared w/o MIGO: </span>
+              <strong className="text-amber-700 dark:text-amber-300">{kpis.sapHygieneAudit.clearedMissingMigoCount}</strong>
+            </div>
+            <div className="px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-purple-300/70 dark:border-purple-500/30">
+              <span className="text-slate-500 dark:text-slate-400">MIRO Invoiced w/o MIGO: </span>
+              <strong className="text-purple-700 dark:text-purple-300">{kpis.sapHygieneAudit.invoicedMissingMigoCount}</strong>
+            </div>
+            <div className="px-3 py-1.5 rounded-xl bg-white/90 dark:bg-slate-900/90 border border-slate-200 dark:border-slate-800">
+              <span className="text-slate-500 dark:text-slate-400">Ghost Backlog Value: </span>
+              <strong className="text-slate-900 dark:text-white">
+                {formatCurrency(kpis.sapHygieneAudit.missingMigoValueBrl, 'BRL')}
+              </strong>
+            </div>
+          </div>
+        </div>
+
+        {/* Interactive Audit Filter Pills */}
+        <div className="flex flex-wrap items-center gap-2 pt-1">
+          <button
+            type="button"
+            onClick={() => setAuditFilter('ALL_OPEN')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border ${
+              auditFilter === 'ALL_OPEN'
+                ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 border-slate-900 dark:border-white shadow-xs'
+                : 'bg-white/85 dark:bg-slate-900/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-slate-400'
+            }`}
+          >
+            All Open POs ({openPoItems.length})
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(
+                auditFilter === 'Action Required: Cleared/Invoiced, Missing MIGO'
+                  ? 'ALL_OPEN'
+                  : 'Action Required: Cleared/Invoiced, Missing MIGO'
+              )
+            }
+            className={`px-3 py-1.5 rounded-xl text-xs font-semibold transition-all cursor-pointer border flex items-center gap-1.5 ${
+              auditFilter === 'Action Required: Cleared/Invoiced, Missing MIGO'
+                ? 'bg-gradient-to-r from-amber-600 to-purple-600 text-white border-purple-500 shadow-xs'
+                : 'bg-amber-500/15 dark:bg-purple-500/20 text-amber-900 dark:text-purple-200 border-amber-400/50 dark:border-purple-400/40 hover:bg-amber-500/25'
+            }`}
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+            <span>Action Required: Cleared/Invoiced, Missing MIGO ({kpis.sapHygieneAudit.missingMigoTotalCount})</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(auditFilter === 'CLEARED_NO_MIGO' ? 'ALL_OPEN' : 'CLEARED_NO_MIGO')
+            }
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border ${
+              auditFilter === 'CLEARED_NO_MIGO'
+                ? 'bg-amber-600 text-white border-amber-600'
+                : 'bg-white/85 dark:bg-slate-900/80 text-amber-800 dark:text-amber-300 border-amber-300/70 dark:border-amber-500/30 hover:border-amber-500'
+            }`}
+          >
+            DATA_DESEMBARACO w/o MIGO ({kpis.sapHygieneAudit.clearedMissingMigoCount})
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(auditFilter === 'MIRO_NO_MIGO' ? 'ALL_OPEN' : 'MIRO_NO_MIGO')
+            }
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border ${
+              auditFilter === 'MIRO_NO_MIGO'
+                ? 'bg-purple-600 text-white border-purple-600'
+                : 'bg-white/85 dark:bg-slate-900/80 text-purple-800 dark:text-purple-300 border-purple-300/70 dark:border-purple-500/30 hover:border-purple-500'
+            }`}
+          >
+            COM MIRO w/o MIGO ({kpis.sapHygieneAudit.invoicedMissingMigoCount})
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(
+                auditFilter === 'Partial Receipt (Open Balance)'
+                  ? 'ALL_OPEN'
+                  : 'Partial Receipt (Open Balance)'
+              )
+            }
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border ${
+              auditFilter === 'Partial Receipt (Open Balance)'
+                ? 'bg-cyan-600 text-white border-cyan-600'
+                : 'bg-white/85 dark:bg-slate-900/80 text-cyan-800 dark:text-cyan-300 border-cyan-300/70 dark:border-cyan-500/30 hover:border-cyan-500'
+            }`}
+          >
+            Partial Receipt (Open Balance) ({kpis.sapHygieneAudit.partialReceiptOpenCount})
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(
+                auditFilter === 'True Open / Pending Shipment'
+                  ? 'ALL_OPEN'
+                  : 'True Open / Pending Shipment'
+              )
+            }
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border ${
+              auditFilter === 'True Open / Pending Shipment'
+                ? 'bg-indigo-600 text-white border-indigo-600'
+                : 'bg-white/85 dark:bg-slate-900/80 text-slate-700 dark:text-slate-300 border-slate-200 dark:border-slate-800 hover:border-indigo-400'
+            }`}
+          >
+            True Open / Pending Shipment ({kpis.sapHygieneAudit.trueOpenPendingCount})
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(
+                auditFilter === 'Audit: Closed Without MIGO (ELIKZ = X)'
+                  ? 'ALL_OPEN'
+                  : 'Audit: Closed Without MIGO (ELIKZ = X)'
+              )
+            }
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border ${
+              auditFilter === 'Audit: Closed Without MIGO (ELIKZ = X)'
+                ? 'bg-rose-600 text-white border-rose-600'
+                : 'bg-white/85 dark:bg-slate-900/80 text-rose-700 dark:text-rose-300 border-rose-300/60 dark:border-rose-500/30 hover:border-rose-500'
+            }`}
+          >
+            Audit: Closed Without MIGO (ELIKZ = X) ({kpis.sapHygieneAudit.closedWithoutMigoCount})
+          </button>
+
+          <button
+            type="button"
+            onClick={() =>
+              setAuditFilter(
+                auditFilter === 'Confirmed Received (MIGO)'
+                  ? 'ALL_OPEN'
+                  : 'Confirmed Received (MIGO)'
+              )
+            }
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium transition-all cursor-pointer border flex items-center gap-1 ${
+              auditFilter === 'Confirmed Received (MIGO)'
+                ? 'bg-emerald-600 text-white border-emerald-600'
+                : 'bg-white/85 dark:bg-slate-900/80 text-emerald-800 dark:text-emerald-300 border-emerald-300/70 dark:border-emerald-500/30 hover:border-emerald-500'
+            }`}
+          >
+            <FileCheck2 className="w-3.5 h-3.5" />
+            <span>Confirmed Received (MIGO) ({kpis.sapHygieneAudit.confirmedReceivedCount})</span>
+          </button>
+        </div>
+      </div>
+
       {/* Main Split: Open Quantities Monitor + Chart */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-5">
-        <div className="xl:col-span-9 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+        <div className="xl:col-span-12 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
-                {tr.executive.openMonitorTitle}
-              </h2>
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
+                  {tr.executive.openMonitorTitle}
+                </h2>
+                {auditFilter !== 'ALL_OPEN' && (
+                  <span className="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-md text-[11px] font-semibold bg-amber-500/15 text-amber-800 dark:bg-purple-500/25 dark:text-purple-200 border border-amber-500/30 dark:border-purple-400/35">
+                    <span>Audit Filter: {auditFilter}</span>
+                    <button
+                      type="button"
+                      onClick={() => setAuditFilter('ALL_OPEN')}
+                      className="underline hover:no-underline ml-1 cursor-pointer"
+                    >
+                      Reset
+                    </button>
+                  </span>
+                )}
+              </div>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {tr.executive.openMonitorSubtitle}
               </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-              {fmt(tr.executive.activeLines, { count: openPoItems.length })}
-            </span>
+            <div className="flex items-center gap-2.5">
+              <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                {fmt(tr.executive.activeLines, { count: displayedAuditItems.length })}
+              </span>
+              <button
+                type="button"
+                onClick={() => exportPendingOrdersExcel(displayedAuditItems)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>Export Pending POs (.xlsx)</span>
+              </button>
+            </div>
           </div>
 
-          {openPoItems.length === 0 ? (
+          {displayedAuditItems.length === 0 ? (
             <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
               <div>{tr.executive.noPendingPo}</div>
-              {hasActiveFilters && onResetFilters && (
+              {(hasActiveFilters || auditFilter !== 'ALL_OPEN') && (
                 <button
                   type="button"
-                  onClick={onResetFilters}
-                  className="inline-flex items-center px-3 py-1.5 text-xs font-medium rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white"
+                  onClick={() => {
+                    setAuditFilter('ALL_OPEN');
+                    onResetFilters?.();
+                  }}
+                  className="inline-flex items-center px-3 py-1.5 text-xs font-medium rounded-lg bg-cyan-600 hover:bg-cyan-500 text-white cursor-pointer"
                 >
                   {tr.executive.clearAllFilters}
                 </button>
@@ -789,83 +1029,174 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
                 <thead>
                   <tr className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 whitespace-nowrap">
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colPoRef}</th>
-                    <th className="py-2.5 px-2 font-medium">{tr.executive.colMaterialDesc}</th>
+                    <th className="py-2.5 px-2 font-medium">ELEMENTO PEP</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colNcm}</th>
-                    <th className="py-2.5 px-2 font-medium">{tr.executive.colPepProject}</th>
+                    <th className="py-2.5 px-2 font-medium">{tr.executive.colMaterialDesc}</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colSupplier}</th>
                     <th className="py-2.5 px-2 font-medium text-right">{tr.executive.colOpenQty}</th>
+                    <th className="py-2.5 px-2 font-medium">SAP Receipt &amp; Ghost Order Audit (MIGO / MIRO / DI)</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colEindtDelay}</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colStatus}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800/70">
-                  {openPoItems.map((item) => (
-                    <tr
-                      key={item.id}
-                      className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
-                    >
-                      <td className="py-2.5 px-2 whitespace-nowrap">
-                        <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
-                          {item.PEDIDO}
-                        </div>
-                        {item.ULTIMO_PROCESSO_IMPORTACAO ? (
-                          <button
-                            type="button"
-                            onClick={() => onSelectProcess(item.ULTIMO_PROCESSO_IMPORTACAO)}
-                            className="text-[11px] font-mono text-cyan-600 dark:text-cyan-400 hover:underline"
-                          >
-                            {item.ULTIMO_PROCESSO_IMPORTACAO}
-                          </button>
-                        ) : (
-                          <span className="text-[11px] text-slate-400">{tr.common.noShipment}</span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2 max-w-[140px]">
-                        <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                          {item.MATERIAL}
-                        </div>
-                        <div className="truncate font-medium text-slate-900 dark:text-slate-100" title={item.DESCRICAO_MATERIAL}>
-                          {item.DESCRICAO_MATERIAL}
-                        </div>
-                      </td>
-                      <td className="py-2.5 px-2 font-mono whitespace-nowrap">
-                        <span className="text-slate-700 dark:text-slate-300">{item.FUP_NCMS}</span>
-                        {isDrawbackExpectedNcm(item.FUP_NCMS) && !item.FUP_ATO_CONCESSORIO && (
-                          <span
-                            title={tr.executive.drawbackMissingTooltip}
-                            className="ml-1 inline-flex items-center text-amber-600 dark:text-amber-400"
-                          >
-                            <AlertTriangle className="w-3.5 h-3.5" />
-                          </span>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2 max-w-[105px] truncate text-slate-700 dark:text-slate-300" title={item.DESCRICAO_ELEMENTO_PEP}>
-                        {item.DESCRICAO_ELEMENTO_PEP || '-'}
-                      </td>
-                      <td className="py-2.5 px-2 max-w-[105px] truncate text-slate-700 dark:text-slate-300" title={item.NOME_FORNECEDOR}>
-                        {item.NOME_FORNECEDOR}
-                      </td>
-                      <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap font-semibold text-slate-900 dark:text-white">
-                        {formatNumber(item.QUANTIDADE_PENDENTE, 0)} {item.UNIDADE}
-                      </td>
-                      <td className="py-2.5 px-2 whitespace-nowrap font-mono tabular-nums">
-                        <div className="text-slate-700 dark:text-slate-300">
-                          {formatDateBr(item.DATA_ENTREGA_PREVISTA)}
-                        </div>
-                        {item.DIAS_ATRASO_ENTREGA > 0 && (
-                          <div className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">
-                            {fmt(tr.executive.delayDays, { days: item.DIAS_ATRASO_ENTREGA })}
+                  {displayedAuditItems.map((item) => {
+                    const pepCode = item.ELEMENTO_PEP || item.projectCode || item.ELEMENTO_PEP_INTERNO || 'SEM ELEMENTO PEP';
+                    const pepDesc = item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || '';
+                    const isMissingMigoAlert =
+                      item.auditReceiptStatus === 'Action Required: Cleared/Invoiced, Missing MIGO';
+                    const isClosedWithoutMigo =
+                      item.auditReceiptStatus === 'Audit: Closed Without MIGO (ELIKZ = X)';
+                    const isConfirmedMigo =
+                      item.auditReceiptStatus === 'Confirmed Received (MIGO)';
+                    const isPartialReceipt =
+                      item.auditReceiptStatus === 'Partial Receipt (Open Balance)';
+
+                    return (
+                      <tr
+                        key={item.id}
+                        className={`transition-colors ${
+                          isMissingMigoAlert
+                            ? 'bg-amber-500/8 dark:bg-purple-500/12 hover:bg-amber-500/15 dark:hover:bg-purple-500/20'
+                            : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <td className="py-2.5 px-2 whitespace-nowrap">
+                          <div className="font-mono font-semibold text-slate-900 dark:text-slate-100">
+                            {item.PEDIDO}
                           </div>
-                        )}
-                      </td>
-                      <td className="py-2.5 px-2 whitespace-nowrap">
-                        <StatusBadge
-                          label={translateDeliveryStatus(item.STATUS_PRAZO_ENTREGA, lang)}
-                          tone={getDeliveryStatusTone(item.STATUS_PRAZO_ENTREGA)}
-                        />
-                      </td>
-                    </tr>
-                  ))}
+                          {item.ULTIMO_PROCESSO_IMPORTACAO ? (
+                            <button
+                              type="button"
+                              onClick={() => onSelectProcess(item.ULTIMO_PROCESSO_IMPORTACAO)}
+                              className="text-[11px] font-mono text-cyan-600 dark:text-cyan-400 hover:underline cursor-pointer"
+                            >
+                              {item.ULTIMO_PROCESSO_IMPORTACAO}
+                            </button>
+                          ) : (
+                            <span className="text-[11px] text-slate-400">{tr.common.noShipment}</span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 max-w-[165px]" title={item.projectDisplayLabel || pepCode}>
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md font-mono font-bold text-[11px] bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25">
+                            {pepCode}
+                          </span>
+                          {pepDesc && pepDesc !== pepCode && (
+                            <div className="text-[11px] text-slate-500 dark:text-slate-400 truncate mt-0.5">
+                              {pepDesc}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 font-mono whitespace-nowrap">
+                          <span className="text-slate-700 dark:text-slate-300">{item.FUP_NCMS}</span>
+                          {isDrawbackExpectedNcm(item.FUP_NCMS) && !item.FUP_ATO_CONCESSORIO && (
+                            <span
+                              title={tr.executive.drawbackMissingTooltip}
+                              className="ml-1 inline-flex items-center text-amber-600 dark:text-amber-400"
+                            >
+                              <AlertTriangle className="w-3.5 h-3.5" />
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 max-w-[145px]">
+                          <div className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
+                            {item.MATERIAL}
+                          </div>
+                          <div className="truncate font-medium text-slate-900 dark:text-slate-100" title={item.DESCRICAO_MATERIAL}>
+                            {item.DESCRICAO_MATERIAL}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2 max-w-[105px] truncate text-slate-700 dark:text-slate-300" title={item.NOME_FORNECEDOR}>
+                          {item.NOME_FORNECEDOR}
+                        </td>
+                        <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
+                          <div className="font-bold text-slate-900 dark:text-white">
+                            {formatNumber(item.QUANTIDADE_PENDENTE, 0)} {item.UNIDADE}
+                          </div>
+                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                            Rec: {formatNumber(item.QUANTIDADE_RECEBIDA_LIQUIDA, 0)} / {formatNumber(item.QUANTIDADE_PEDIDA, 0)}
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2 min-w-[250px]">
+                          {/* Primary auditReceiptStatus Badge */}
+                          <div className="mb-1">
+                            <span
+                              className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold tracking-tight border ${
+                                isMissingMigoAlert
+                                  ? 'bg-gradient-to-r from-amber-500/20 to-purple-500/20 text-amber-900 dark:text-purple-200 border-amber-500/45 dark:border-purple-400/45'
+                                  : isClosedWithoutMigo
+                                    ? 'bg-rose-500/15 text-rose-800 dark:text-rose-300 border-rose-500/35'
+                                    : isConfirmedMigo
+                                      ? 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border-emerald-500/35'
+                                      : isPartialReceipt
+                                        ? 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-300 border-cyan-500/35'
+                                        : 'bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border-slate-300 dark:border-slate-700'
+                              }`}
+                            >
+                              {item.auditReceiptStatus}
+                            </span>
+                          </div>
+                          {/* Badges for STATUS_MIGO, STATUS_MIRO, ULTIMA_DATA_RECEBIMENTO, DATA_DESEMBARACO */}
+                          <div className="flex flex-wrap items-center gap-1 font-mono text-[10px]">
+                            <span
+                              className={`px-1.5 py-0.5 rounded border ${
+                                item.STATUS_MIGO.startsWith('RECEBIDO')
+                                  ? 'bg-emerald-500/12 text-emerald-700 dark:text-emerald-300 border-emerald-500/30'
+                                  : item.STATUS_MIGO === 'RECEBIMENTO PARCIAL'
+                                    ? 'bg-cyan-500/12 text-cyan-700 dark:text-cyan-300 border-cyan-500/30'
+                                    : 'bg-amber-500/12 text-amber-700 dark:text-amber-300 border-amber-500/30'
+                              }`}
+                            >
+                              MIGO: {item.STATUS_MIGO}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded border ${
+                                item.STATUS_MIRO === 'COM MIRO'
+                                  ? 'bg-purple-500/15 text-purple-700 dark:text-purple-300 border-purple-500/30 font-semibold'
+                                  : 'bg-slate-100 dark:bg-slate-800/80 text-slate-600 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                              }`}
+                              title={item.FUP_DOCUMENTOS_MIRO ? `MIRO: ${item.FUP_DOCUMENTOS_MIRO}` : undefined}
+                            >
+                              MIRO: {item.STATUS_MIRO}
+                            </span>
+                            {item.ELIKZ === 'X' && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-500/15 text-rose-700 dark:text-rose-300 border border-rose-500/30 font-semibold">
+                                ELIKZ=X
+                              </span>
+                            )}
+                            <span className="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800/90 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                              Últ. Rec: {formatDateBr(item.ULTIMA_DATA_RECEBIMENTO)}
+                            </span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded border ${
+                                item.DATA_DESEMBARACO
+                                  ? 'bg-amber-500/15 text-amber-800 dark:text-amber-200 border-amber-500/35 font-semibold'
+                                  : 'bg-slate-100 dark:bg-slate-800/90 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                              }`}
+                            >
+                              Desemb.: {formatDateBr(item.DATA_DESEMBARACO)}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="py-2.5 px-2 whitespace-nowrap font-mono tabular-nums">
+                          <div className="text-slate-700 dark:text-slate-300">
+                            {formatDateBr(item.DATA_ENTREGA_PREVISTA)}
+                          </div>
+                          {item.DIAS_ATRASO_ENTREGA > 0 && (
+                            <div className="text-[11px] text-rose-600 dark:text-rose-400 font-semibold">
+                              {fmt(tr.executive.delayDays, { days: item.DIAS_ATRASO_ENTREGA })}
+                            </div>
+                          )}
+                        </td>
+                        <td className="py-2.5 px-2 whitespace-nowrap">
+                          <StatusBadge
+                            label={translateDeliveryStatus(item.STATUS_PRAZO_ENTREGA, lang)}
+                            tone={getDeliveryStatusTone(item.STATUS_PRAZO_ENTREGA)}
+                          />
+                        </td>
+                      </tr>
+                    );
+                  })}
                 </tbody>
               </table>
             </div>
@@ -873,7 +1204,7 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
         </div>
 
         {/* Open Qty by PO Chart */}
-        <div className="xl:col-span-3 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col">
+        <div className="xl:col-span-12 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-4 flex flex-col">
           <div className="mb-3">
             <h2 className="text-sm font-semibold text-slate-900 dark:text-white">
               {tr.executive.pendingVolTitle}
@@ -882,7 +1213,7 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
               {tr.executive.pendingVolSubtitle}
             </p>
           </div>
-          <div className="flex-1 min-h-[240px] text-slate-700 dark:text-slate-200">
+          <div className="h-[220px] text-slate-700 dark:text-slate-200">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={openPoChartData} margin={{ top: 20, right: 6, left: -18, bottom: 18 }}>
                 <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.18)" />
@@ -1040,44 +1371,67 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
                 {tr.executive.noPepProjects}
               </div>
             ) : (
-              kpis.pepProgress.map((pep, idx) => (
-                <div key={`${pep.pepCode}::${pep.pepDescription}::${idx}`} className="space-y-1.5">
-                  <div className="flex items-center justify-between text-xs">
-                    <div className="font-medium text-slate-900 dark:text-slate-100 truncate pr-3">
-                      {pep.pepDescription}{' '}
-                      <span className="font-mono text-[11px] text-slate-400">({pep.pepCode})</span>
+              kpis.pepProgress.map((pep, idx) => {
+                const openValueSummary =
+                  Object.entries(pep.openValueByCurrency)
+                    .filter(([, val]) => val > 0)
+                    .map(([curr, val]) => formatCurrency(val, curr))
+                    .join(' · ') || 'USD 0,00';
+                return (
+                  <div
+                    key={`${pep.pepCode}::${pep.pepDescription}::${idx}`}
+                    className="p-3 rounded-xl border border-slate-100 dark:border-slate-800/80 bg-slate-50/50 dark:bg-slate-950/40 space-y-2"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="px-2 py-0.5 rounded-md font-mono font-bold text-[11px] bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25 shrink-0">
+                          {pep.pepCode}
+                        </span>
+                        {pep.pepDescription && pep.pepDescription !== pep.pepCode && (
+                          <span className="font-medium text-slate-900 dark:text-slate-100 truncate">
+                            {pep.pepDescription}
+                          </span>
+                        )}
+                        <span className="px-1.5 py-0.5 rounded bg-slate-200/80 dark:bg-slate-800 text-[10px] font-mono text-slate-600 dark:text-slate-300 shrink-0">
+                          {pep.poCount} PO{pep.poCount === 1 ? '' : 's'}
+                        </span>
+                      </div>
+                      <div className="font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                        {fmt(tr.executive.pctRec, {
+                          pct: pep.pctReceived,
+                          val: formatCurrency(pep.totalValueBrl, 'BRL'),
+                        })}
+                      </div>
                     </div>
-                    <div className="font-mono tabular-nums text-slate-600 dark:text-slate-300 whitespace-nowrap">
-                      {fmt(tr.executive.pctRec, {
-                        pct: pep.pctReceived,
-                        val: formatCurrency(pep.totalValueBrl, 'BRL'),
-                      })}
+                    <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden flex">
+                      <div
+                        style={{ width: `${pep.pctReceived}%` }}
+                        className="bg-emerald-500 h-full transition-all"
+                        title={fmt(tr.executive.receivedTooltip, { qty: formatNumber(pep.receivedQty, 0) })}
+                      />
+                      <div
+                        style={{ width: `${pep.pctInTransit}%` }}
+                        className="bg-cyan-500 h-full transition-all"
+                        title={fmt(tr.executive.inTransitTooltip, { qty: formatNumber(pep.inTransitQty, 0) })}
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
+                      <span>
+                        {fmt(tr.executive.orderedQty, { qty: formatNumber(pep.totalOrdered, 0) })} · Open Qty:{' '}
+                        <strong className="text-slate-800 dark:text-slate-200">{formatNumber(pep.openQty, 0)}</strong> · Open Val:{' '}
+                        <strong className="text-cyan-700 dark:text-cyan-300">{openValueSummary}</strong>
+                      </span>
+                      <span>
+                        {fmt(tr.executive.pepProgressDetail, {
+                          rec: formatNumber(pep.receivedQty, 0),
+                          transit: formatNumber(pep.inTransitQty, 0),
+                          pending: formatNumber(pep.pendingShipmentQty, 0),
+                        })}
+                      </span>
                     </div>
                   </div>
-                  <div className="h-2.5 w-full rounded-full bg-slate-200 dark:bg-slate-800 overflow-hidden flex">
-                    <div
-                      style={{ width: `${pep.pctReceived}%` }}
-                      className="bg-emerald-500 h-full transition-all"
-                      title={fmt(tr.executive.receivedTooltip, { qty: formatNumber(pep.receivedQty, 0) })}
-                    />
-                    <div
-                      style={{ width: `${pep.pctInTransit}%` }}
-                      className="bg-cyan-500 h-full transition-all"
-                      title={fmt(tr.executive.inTransitTooltip, { qty: formatNumber(pep.inTransitQty, 0) })}
-                    />
-                  </div>
-                  <div className="flex justify-between text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400">
-                    <span>{fmt(tr.executive.orderedQty, { qty: formatNumber(pep.totalOrdered, 0) })}</span>
-                    <span>
-                      {fmt(tr.executive.pepProgressDetail, {
-                        rec: formatNumber(pep.receivedQty, 0),
-                        transit: formatNumber(pep.inTransitQty, 0),
-                        pending: formatNumber(pep.pendingShipmentQty, 0),
-                      })}
-                    </span>
-                  </div>
-                </div>
-              ))
+                );
+              })
             )}
           </div>
         </div>

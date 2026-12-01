@@ -4,6 +4,7 @@ import autoTable from 'jspdf-autotable';
 import type {
   CashFlowEntry,
   DrawbackAnalyticsResult,
+  FupItemRow,
   MaterialProcurementItem,
   NumerarioAnalysisResult,
   OrderStatusMatrixData,
@@ -15,6 +16,43 @@ import type {
 } from '../types/comex';
 import { formatCurrency, formatDateBr } from './sapParser';
 import { RAW_SEED_RECORDS_FOR_TEMPLATE } from '../data/mfxSeedData';
+
+export function exportPendingOrdersExcel(items: FupItemRow[]): void {
+  const rows = items.map((item) => ({
+    'PO (PEDIDO)': item.PEDIDO,
+    'ITEM': item.ITEM_PEDIDO,
+    'ELEMENTO PEP': item.ELEMENTO_PEP || item.projectCode || 'SEM ELEMENTO PEP',
+    'DESCRIÇÃO PROJETO (PEP)': item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || '-',
+    'NCM': item.FUP_NCMS || 'SEM NCM',
+    'MATERIAL': item.MATERIAL || '-',
+    'DESCRIÇÃO MATERIAL (PT)': item.DESCRICAO_MATERIAL || '-',
+    'DESCRIÇÃO MATERIAL (EN)': item.DESCRICAO_MATERIAL_INGLES || '-',
+    'FORNECEDOR': item.NOME_FORNECEDOR || '-',
+    'ATO CONCESSÓRIO (AC)': item.FUP_ATO_CONCESSORIO || 'SEM AC (INTEGRAL)',
+    'PROCESSO MFX': item.ULTIMO_PROCESSO_IMPORTACAO || 'AGUARDANDO EMBARQUE',
+    'QTD PEDIDA': item.QUANTIDADE_PEDIDA,
+    'QTD RECEBIDA': item.QUANTIDADE_RECEBIDA_LIQUIDA,
+    'QTD PENDENTE': item.QUANTIDADE_PENDENTE,
+    'UNIDADE': item.UNIDADE || 'UND',
+    'AUDIT RECEIPT STATUS': item.auditReceiptStatus,
+    'STATUS MIGO': item.STATUS_MIGO,
+    'STATUS MIRO': item.STATUS_MIRO,
+    'ELIKZ': item.ELIKZ || '-',
+    'ÚLT. RECEBIMENTO (MIGO)': formatDateBr(item.ULTIMA_DATA_RECEBIMENTO),
+    'DATA DESEMBARAÇO (DI)': formatDateBr(item.DATA_DESEMBARACO),
+    'DOCS MIRO': item.FUP_DOCUMENTOS_MIRO || '-',
+    'MOEDA': item.MOEDA || 'USD',
+    'VALOR LÍQUIDO': item.VALOR_LIQUIDO,
+    'ENTREGA PREVISTA (EINDT)': formatDateBr(item.DATA_ENTREGA_PREVISTA),
+    'ETA': formatDateBr(item.ETA),
+    'STATUS PRAZO': item.STATUS_PRAZO_ENTREGA,
+    'DIAS ATRASO': item.DIAS_ATRASO_ENTREGA,
+  }));
+  const ws = XLSX.utils.json_to_sheet(rows);
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, 'Pending POs Comex');
+  XLSX.writeFile(wb, 'MFX_Pending_POs_Open_Quantities.xlsx');
+}
 
 export function exportShipmentsWorkbook(processes: ShipmentProcessRow[]): void {
   const superHeaders = [
@@ -85,7 +123,7 @@ export function buildOrderStatusMatrixAoa(
 ): (string | number)[][] {
   const aoa: (string | number)[][] = [];
 
-  // Top 8 metadata header rows (Cols A-G blank, Col H labels, Cols I+ dynamic PO/BL, final col blank/QTD AC)
+  // Top 9 metadata header rows (Cols A-G blank, Col H labels, Cols I+ dynamic PO/BL, final col blank/QTD AC)
   const makeMetaRow = (label: string, getter: (c: typeof matrix.columns[0]) => string | number, lastCol = '') => [
     '', '', '', '', '', '', '', label,
     ...matrix.columns.map(getter),
@@ -117,8 +155,17 @@ export function buildOrderStatusMatrixAoa(
   ]);
 
   for (const section of matrix.sections) {
+    let sectionQtdAcSum = 0;
+    const sectionColSums = matrix.columns.map(() => 0);
+
     for (const mat of section.materials) {
       const qtdAc = qtdAcOverrides[mat.rowKey] ?? mat.qtdAcDefault;
+      sectionQtdAcSum += qtdAc;
+      const rowColQtys = matrix.columns.map((c, idx) => {
+        const q = mat.quantities[c.key] || 0;
+        sectionColSums[idx] += q;
+        return q;
+      });
       aoa.push([
         mat.materialCode,
         mat.descPt,
@@ -126,10 +173,25 @@ export function buildOrderStatusMatrixAoa(
         mat.ncm,
         mat.um,
         mat.estoque,
-        mat.elementoPep && mat.elementoPep !== '-' ? mat.elementoPep : '',
+        mat.elementoPep && mat.elementoPep !== '-' ? mat.elementoPep : section.label,
         mat.acNumber ? `AC ${mat.acNumber}` : '-',
-        ...matrix.columns.map((c) => mat.quantities[c.key] || 0),
+        ...rowColQtys,
         qtdAc,
+      ]);
+    }
+
+    if (section.materials.length > 0) {
+      aoa.push([
+        `SUBTOTAL ${section.pepCode}`,
+        section.label,
+        '',
+        '',
+        '',
+        '',
+        section.pepCode,
+        'TOTAL PEP',
+        ...sectionColSums,
+        sectionQtdAcSum,
       ]);
     }
   }
@@ -153,6 +215,8 @@ export function exportCashFlowExcel(entries: CashFlowEntry[]): void {
     Origem: e.source,
     Referencia: e.reference,
     'Processo MFX': e.processRef,
+    'ELEMENTO PEP': e.elementoPep || 'SEM ELEMENTO PEP',
+    'Projeto (PEP)': e.pepDisplayLabel || e.elementoPep || 'SEM ELEMENTO PEP',
     Parceiro: e.partner,
     Documento: e.documentNumber,
     Categoria: e.category,
@@ -189,9 +253,10 @@ export function exportCashFlowPdf(entries: CashFlowEntry[]): void {
 
   autoTable(doc, {
     startY: 88,
-    head: [['Ref / MFX', 'Partner', 'Category', 'Document', 'Due Date', 'Original', 'Amount (BRL)', 'Status']],
+    head: [['Ref / MFX', 'ELEMENTO PEP', 'Partner', 'Category', 'Document', 'Due Date', 'Original', 'Amount (BRL)', 'Status']],
     body: entries.map((e) => [
       `${e.reference}${e.processRef !== '-' ? ` (${e.processRef})` : ''}`,
+      e.pepDisplayLabel || e.elementoPep || 'SEM ELEMENTO PEP',
       e.partner,
       e.category,
       e.documentNumber,

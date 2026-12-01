@@ -36,12 +36,13 @@ import type {
   FupItemRow,
   KraljicOverride,
   NumerarioOverride,
+  ShipmentOperationalStatus,
   ShipmentOverrides,
   SimilarGroupDecision,
   SwotData,
 } from './types/comex';
 import { INITIAL_MFX_SEED_DATA } from './data/mfxSeedData';
-import { parseFupWorkbook } from './utils/sapParser';
+import { parseFupWorkbook, sanitizeHydratedFupRows } from './utils/sapParser';
 import {
   buildDrawbackAnalytics,
   buildMaterialAnalytics,
@@ -75,7 +76,15 @@ import {
 } from './services/firebase';
 import { useI18n } from './i18n/I18nContext';
 import { LANGUAGE_OPTIONS } from './i18n/translations';
-import { translateDeliveryStatus } from './i18n/helpers';
+import { translateDeliveryStatus, translateShipmentStatus } from './i18n/helpers';
+
+const SHIPMENT_STATUS_FILTER_OPTIONS: ShipmentOperationalStatus[] = [
+  'AG. PRONTIDAO DA CARGA',
+  'EM TRÂNSITO',
+  'AG. DESEMBARAÇO',
+  'PARADO AG. DRAWBACK',
+  'ENTREGUE',
+];
 
 type TabId =
   | 'monitoring'
@@ -106,6 +115,8 @@ const LS_SWOT_KEY = 'mfx_comex_custom_swots_v1';
 const LS_KRALJIC_KEY = 'mfx_comex_kraljic_overrides_v1';
 const LS_SIMILAR_KEY = 'mfx_comex_similar_decisions_v1';
 const LS_NUMERARIO_KEY = 'mfx_comex_numerario_overrides_v1';
+const LS_FUP_ROWS_KEY = 'mfx_comex_uploaded_fup_rows_v1';
+const LS_FUP_LABEL_KEY = 'mfx_comex_uploaded_fup_label_v1';
 const LS_THEME_KEY = 'mfx_comex_theme_v2';
 
 function readStorage<T>(key: string, fallback: T): T {
@@ -168,8 +179,16 @@ export default function App() {
     return saved ? saved === 'dark' : false;
   });
 
-  const [rawItems, setRawItems] = useState<FupItemRow[]>(INITIAL_MFX_SEED_DATA);
-  const [uploadedSourceLabel, setUploadedSourceLabel] = useState<string | null>(null);
+  const [rawItems, setRawItems] = useState<FupItemRow[]>(() => {
+    const cached = readStorage<FupItemRow[] | null>(LS_FUP_ROWS_KEY, null);
+    if (Array.isArray(cached) && cached.length > 0) {
+      return sanitizeHydratedFupRows(cached);
+    }
+    return INITIAL_MFX_SEED_DATA;
+  });
+  const [uploadedSourceLabel, setUploadedSourceLabel] = useState<string | null>(() =>
+    readStorage<string | null>(LS_FUP_LABEL_KEY, null)
+  );
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [uploadBanner, setUploadBanner] = useState<string | null>(null);
   const dataSourceLabel = uploadedSourceLabel ?? tr.app.baselineDataset;
@@ -295,8 +314,15 @@ export default function App() {
         }
 
         if (cloudFup && cloudFup.rows.length > 0) {
-          setRawItems(cloudFup.rows);
+          const sanitizedRows = sanitizeHydratedFupRows(cloudFup.rows);
+          setRawItems(sanitizedRows);
           setUploadedSourceLabel(cloudFup.sourceLabel);
+          try {
+            localStorage.setItem(LS_FUP_ROWS_KEY, JSON.stringify(sanitizedRows));
+            localStorage.setItem(LS_FUP_LABEL_KEY, JSON.stringify(cloudFup.sourceLabel));
+          } catch {
+            // Ignore browser storage quota limits
+          }
         }
 
         cloudHydratedRef.current = true;
@@ -388,7 +414,7 @@ export default function App() {
   }, [numerarioOverrides]);
 
   const filterOptions = useMemo(() => {
-    const peps = new Set<string>();
+    const pepMap = new Map<string, string>();
     const acs = new Set<string>();
     const suppliers = new Set<string>();
     const ncms = new Set<string>();
@@ -397,7 +423,26 @@ export default function App() {
     let hasMissingNcm = false;
 
     for (const item of rawItems) {
-      if (item.DESCRICAO_ELEMENTO_PEP) peps.add(item.DESCRICAO_ELEMENTO_PEP);
+      const pepCode = (
+        item.ELEMENTO_PEP ||
+        item.projectCode ||
+        item.ELEMENTO_PEP_INTERNO ||
+        item.DESCRICAO_ELEMENTO_PEP ||
+        ''
+      ).trim();
+      if (pepCode) {
+        const displayLabel =
+          item.projectDisplayLabel ||
+          (pepCode !== 'SEM ELEMENTO PEP' &&
+          item.DESCRICAO_ELEMENTO_PEP &&
+          item.DESCRICAO_ELEMENTO_PEP !== pepCode
+            ? `${pepCode} — ${item.DESCRICAO_ELEMENTO_PEP}`
+            : pepCode);
+        const existing = pepMap.get(pepCode);
+        if (!existing || (existing === pepCode && displayLabel !== pepCode)) {
+          pepMap.set(pepCode, displayLabel);
+        }
+      }
       if (item.FUP_ATO_CONCESSORIO) {
         for (const ac of item.FUP_ATO_CONCESSORIO.split(',')) {
           const clean = ac.trim();
@@ -417,7 +462,9 @@ export default function App() {
       if (item.STATUS_PRAZO_ENTREGA) statuses.add(item.STATUS_PRAZO_ENTREGA);
     }
     return {
-      peps: Array.from(peps).sort(),
+      peps: Array.from(pepMap.entries())
+        .map(([code, label]) => ({ code, label }))
+        .sort((a, b) => a.code.localeCompare(b.code)),
       acs: Array.from(acs).sort(),
       suppliers: Array.from(suppliers).sort(),
       ncms: Array.from(ncms).sort(),
@@ -432,7 +479,10 @@ export default function App() {
     [rawItems, filters.dateField]
   );
 
-  const filteredItems = useMemo(() => filterFupItems(rawItems, filters), [rawItems, filters]);
+  const filteredItems = useMemo(
+    () => filterFupItems(rawItems, filters, shipmentOverrides),
+    [rawItems, filters, shipmentOverrides]
+  );
 
   const processes = useMemo(
     () => buildShipmentProcesses(filteredItems, shipmentOverrides),
@@ -479,6 +529,12 @@ export default function App() {
       setFilters(DEFAULT_FILTERS);
       setSelectedProcessRef(null);
       setUploadedSourceLabel(nextLabel);
+      try {
+        localStorage.setItem(LS_FUP_ROWS_KEY, JSON.stringify(items));
+        localStorage.setItem(LS_FUP_LABEL_KEY, JSON.stringify(nextLabel));
+      } catch {
+        // Ignore browser storage quota limits
+      }
       setUploadBanner(
         fmt(tr.app.uploadSuccess, { count: items.length, fileName: file.name, sheetName })
       );
@@ -993,12 +1049,12 @@ export default function App() {
               aria-label={tr.app.filterPep}
               value={filters.pep}
               onChange={(e) => setFilters((f) => ({ ...f, pep: e.target.value }))}
-              className="px-2.5 py-1.5 text-xs rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white max-w-[140px] shadow-2xs"
+              className="px-2.5 py-1.5 text-xs rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white max-w-[195px] shadow-2xs"
             >
               <option value="">{tr.app.allProjects}</option>
               {filterOptions.peps.map((p) => (
-                <option key={p} value={p}>
-                  {p}
+                <option key={p.code} value={p.code}>
+                  {p.label}
                 </option>
               ))}
             </select>
@@ -1072,12 +1128,17 @@ export default function App() {
                   hideDeleted: nextStatus === 'ITEM EXCLUIDO' ? false : f.hideDeleted,
                 }));
               }}
-              className="px-2.5 py-1.5 text-xs rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white max-w-[135px] shadow-2xs"
+              className="px-2.5 py-1.5 text-xs rounded-xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-900 dark:text-white max-w-[160px] shadow-2xs"
             >
               <option value="">{tr.app.allStatus}</option>
               {filterOptions.statuses.map((st) => (
                 <option key={st} value={st}>
                   {translateDeliveryStatus(st, lang)}
+                </option>
+              ))}
+              {SHIPMENT_STATUS_FILTER_OPTIONS.map((st) => (
+                <option key={`SHIPMENT::${st}`} value={`SHIPMENT::${st}`}>
+                  {translateShipmentStatus(st, lang)}
                 </option>
               ))}
             </select>
@@ -1347,6 +1408,8 @@ export default function App() {
                 setFilters(DEFAULT_FILTERS);
                 setSelectedProcessRef(null);
                 setUploadedSourceLabel(null);
+                localStorage.removeItem(LS_FUP_ROWS_KEY);
+                localStorage.removeItem(LS_FUP_LABEL_KEY);
                 setUploadBanner(tr.app.restoredSeedBanner);
               }}
             />

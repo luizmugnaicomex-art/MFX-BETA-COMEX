@@ -119,6 +119,7 @@ export const SapFupExplorer: React.FC<SapFupExplorerProps> = ({
               <thead>
                 <tr className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 whitespace-nowrap">
                   <th className="py-2 px-3">{tr.explorer.colPoItem}</th>
+                  <th className="py-2 px-3">ELEMENTO PEP</th>
                   <th className="py-2 px-3">{tr.explorer.colMfxRef}</th>
                   <th className="py-2 px-3">{tr.explorer.colMaterial}</th>
                   <th className="py-2 px-3">{tr.explorer.colAc}</th>
@@ -139,6 +140,11 @@ export const SapFupExplorer: React.FC<SapFupExplorerProps> = ({
                   >
                     <td className="py-2 px-3 font-mono whitespace-nowrap">
                       {row.PEDIDO}/{row.ITEM_PEDIDO}
+                    </td>
+                    <td className="py-2 px-3 whitespace-nowrap" title={row.projectDisplayLabel}>
+                      <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono font-bold text-[10px] bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25">
+                        {row.ELEMENTO_PEP || row.projectCode || 'SEM ELEMENTO PEP'}
+                      </span>
                     </td>
                     <td className="py-2 px-3 font-mono text-cyan-700 dark:text-cyan-300 whitespace-nowrap">
                       {row.ULTIMO_PROCESSO_IMPORTACAO || '-'}

@@ -6,6 +6,13 @@ export type DeliveryStatus =
   | 'ENTREGA CONCLUIDA SAP'
   | 'ITEM EXCLUIDO';
 
+export type AuditReceiptStatus =
+  | 'Confirmed Received (MIGO)'
+  | 'Action Required: Cleared/Invoiced, Missing MIGO'
+  | 'Audit: Closed Without MIGO (ELIKZ = X)'
+  | 'Partial Receipt (Open Balance)'
+  | 'True Open / Pending Shipment';
+
 export interface ProcessDetailJson {
   NUM_PROCESSO?: string;
   NUM_ATO_CONCESS?: string;
@@ -18,12 +25,16 @@ export interface ProcessDetailJson {
   NAVIO_NUM_VOO?: string;
   INV_DO_EXPORTADOR?: string;
   TIPO_CONTEINER?: string;
+  TIPO_CONTAINER?: string;
+  TIPO_EMBARQUE?: string;
+  INCO1?: string;
+  INCO2?: string;
   LACRE?: string;
-  FREE_TIME_DEMURRAGE?: number;
+  FREE_TIME_DEMURRAGE?: number | string;
   DT_VENC_FREE_TIME_DEMURRAGE?: string;
   DT_DEVOL_CONTAINER?: string;
-  TRANSIT_TIME_ATUALIZADO?: number;
-  LEAD_TIME_ENTREGA?: number;
+  TRANSIT_TIME_ATUALIZADO?: number | string;
+  LEAD_TIME_ENTREGA?: number | string;
   NFENUM?: string;
   DOCNUM?: string;
   SERIES?: string;
@@ -33,10 +44,10 @@ export interface ProcessDetailJson {
   DATA_NF_ENTRADA?: string;
   TRANSP_DI?: string;
   DATA_SOL_NUMERARIO?: string;
-  VALOR_ADT?: number;
+  VALOR_ADT?: number | string;
   NUM_MASTER?: string;
-  CONTAINERS_20?: number;
-  CONTAINERS_40?: number;
+  CONTAINERS_20?: number | string;
+  CONTAINERS_40?: number | string;
   REGIME_TRIBUTARIO?: string;
   AC_SUB?: string;
   ANALYST?: string;
@@ -46,11 +57,11 @@ export interface ProcessDetailJson {
   TRANS_ETA?: string;
   TRANS_ETD?: string;
   BERTHING_DATE?: string;
-  ECOTAX?: number;
-  FRETE_NACIONAL?: number;
-  BROKER_FEE?: number;
-  LI_FEE?: number;
-  DEMURRAGE_COST?: number;
+  ECOTAX?: number | string;
+  FRETE_NACIONAL?: number | string;
+  BROKER_FEE?: number | string;
+  LI_FEE?: number | string;
+  DEMURRAGE_COST?: number | string;
   PI_NUMBER?: string;
   DT_NF?: string;
   DATA_NF?: string;
@@ -58,6 +69,25 @@ export interface ProcessDetailJson {
   NUM_CONHECIMENTO?: string;
   NUM_BL?: string;
   BL_AWB?: string;
+  DT_DESEMBARACO?: string;
+  CANAL_PARAMETRIZ?: string;
+  DT_PREV_EMBARQUE?: string;
+  DT_CONFIRM_EMBARQUE?: string;
+  DT_PREV_CHEG_NAV?: string;
+  DT_EFET_CHEG?: string;
+  NUM_DI?: string;
+  DT_DI?: string;
+  DATA_PRES_CARGA?: string;
+  DATA_ENTREGA_MFX?: string;
+  DATA_LIB_RECEB?: string;
+  DT_CARGA_NAC?: string;
+  ARMAZENAGEM?: number | string;
+  AFRMM?: number | string;
+  CAPATAZIA?: number | string;
+  VALOR_FOB_REAIS?: number | string;
+  VALOR_CIF_REAIS?: number | string;
+  TAXA_DOLAR?: number | string;
+  TAXA_EURO?: number | string;
 }
 
 export interface FiscalDetailJson {
@@ -127,16 +157,23 @@ export interface FupItemRow {
   STATUS_PRAZO_ENTREGA: DeliveryStatus;
   STATUS_ITEM_SAP: string;
   LOEKZ: string;
+  ELIKZ: string;
   STATUS_MIGO: string;
   STATUS_MIRO: string;
+  auditReceiptStatus: AuditReceiptStatus;
+  auditReceiptLabel: string;
   ESTOQUE_LIVRE_PLANTA_0003: number;
   ESTOQUE_QUALIDADE_PLANTA_0003: number;
   ESTOQUE_BLOQUEADO_PLANTA_0003: number;
   ESTOQUE_SOMA_TRES_CATEGORIAS_PLANTA_0003: number;
 
   // 3. Projects (PEP) & Drawback
+  ELEMENTO_PEP: string;
   ELEMENTO_PEP_INTERNO: string;
   DESCRICAO_ELEMENTO_PEP: string;
+  projectCode: string;
+  projectDescription: string;
+  projectDisplayLabel: string;
   FUP_ATO_CONCESSORIO: string;
 
   // 4. Import Process & Customs
@@ -355,6 +392,14 @@ export interface MatrixMaterialRow {
   ncm: string;
   um: string;
   estoque: number;
+  pendingQty: number;
+  statusMigo: string;
+  statusMiro: string;
+  ultimaDataRecebimento: string;
+  dataDesembaraco: string;
+  elikz: string;
+  auditReceiptStatus: AuditReceiptStatus;
+  auditReceiptLabel: string;
   elementoPep: string;
   elementoPepCode: string;
   quantities: Record<string, number>;
@@ -380,6 +425,8 @@ export interface CashFlowEntry {
   source: 'MIRO/FI' | 'LOGISTICS' | 'CUSTOMS/TAXES';
   reference: string;
   processRef: string;
+  elementoPep: string;
+  pepDisplayLabel: string;
   partner: string;
   documentNumber: string;
   issueDate: string;

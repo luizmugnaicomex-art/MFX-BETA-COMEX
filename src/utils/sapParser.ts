@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import type {
+  AuditReceiptStatus,
   DeliveryStatus,
   FaturaJson,
   FinanceiroJson,
@@ -105,57 +106,96 @@ export function parseNumber(value: unknown): number {
   return Number.isFinite(n) ? n : 0;
 }
 
+function isValidYmd(yStr: string, mStr: string, dStr: string): boolean {
+  const y = Number(yStr);
+  const m = Number(mStr);
+  const d = Number(dStr);
+  return Number.isFinite(y) && y >= 1990 && y <= 2100 && m >= 1 && m <= 12 && d >= 1 && d <= 31;
+}
+
 export function parseExcelDate(value: unknown): string {
   if (value === null || value === undefined || value === '') return '';
   if (value instanceof Date && !Number.isNaN(value.getTime())) {
-    return value.toISOString().slice(0, 10);
+    const iso = value.toISOString().slice(0, 10);
+    return iso.startsWith('0000') || iso.startsWith('1899') || iso.startsWith('1900') ? '' : iso;
   }
-  if (typeof value === 'number' && value > 20000 && value < 70000) {
-    // Excel serial date (days since 1899-12-30)
-    const utcDays = Math.floor(value - 25569);
-    const utcMs = utcDays * 86400 * 1000;
-    const d = new Date(utcMs);
-    if (!Number.isNaN(d.getTime())) {
-      return d.toISOString().slice(0, 10);
+  if (typeof value === 'number') {
+    if (value > 20000 && value < 70000) {
+      // Excel serial date (days since 1899-12-30)
+      const utcDays = Math.floor(value - 25569);
+      const utcMs = utcDays * 86400 * 1000;
+      const d = new Date(utcMs);
+      if (!Number.isNaN(d.getTime())) {
+        return d.toISOString().slice(0, 10);
+      }
     }
+    if (value >= 19900101 && value <= 21001231) {
+      const s = Math.trunc(value).toString();
+      const y = s.slice(0, 4);
+      const m = s.slice(4, 6);
+      const d = s.slice(6, 8);
+      if (isValidYmd(y, m, d)) return `${y}-${m}-${d}`;
+    }
+    return '';
   }
   const str = String(value).trim();
-  if (!str || str === '0000-00-00' || str === '00/00/0000') return '';
+  if (
+    !str ||
+    str === '-' ||
+    /^0+$/.test(str.replace(/[-/.]/g, '')) ||
+    str === '0000-00-00' ||
+    str === '00/00/0000' ||
+    str === '00.00.0000' ||
+    str === '00000000'
+  ) {
+    return '';
+  }
 
   // ISO YYYY-MM-DD or YYYY-MM-DDTHH:mm...
   const isoMatch = str.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (isoMatch) {
+    if (!isValidYmd(isoMatch[1], isoMatch[2], isoMatch[3])) return '';
     return `${isoMatch[1]}-${isoMatch[2]}-${isoMatch[3]}`;
   }
 
   // DD/MM/YYYY or DD.MM.YYYY
   const brMatch = str.match(/^(\d{2})[\/.](\d{2})[\/.](\d{4})$/);
   if (brMatch) {
+    if (!isValidYmd(brMatch[3], brMatch[2], brMatch[1])) return '';
     return `${brMatch[3]}-${brMatch[2]}-${brMatch[1]}`;
   }
 
   // YYYYMMDD
   const sapMatch = str.match(/^(\d{4})(\d{2})(\d{2})$/);
   if (sapMatch) {
+    if (!isValidYmd(sapMatch[1], sapMatch[2], sapMatch[3])) return '';
     return `${sapMatch[1]}-${sapMatch[2]}-${sapMatch[3]}`;
   }
 
   return '';
 }
 
+export function cleanValidIsoDate(value: unknown): string {
+  return parseExcelDate(value);
+}
+
 export function formatDateBr(isoDate: string | undefined | null): string {
   if (!isoDate) return '-';
-  const match = isoDate.match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const clean = cleanValidIsoDate(isoDate);
+  if (!clean) return '-';
+  const match = clean.match(/^(\d{4})-(\d{2})-(\d{2})/);
   if (match) {
     return `${match[3]}/${match[2]}/${match[1]}`;
   }
-  return isoDate;
+  return '-';
 }
 
 export function daysBetween(startIso: string, endIso: string): number {
-  if (!startIso || !endIso) return 0;
-  const s = new Date(`${startIso}T00:00:00Z`).getTime();
-  const e = new Date(`${endIso}T00:00:00Z`).getTime();
+  const cleanStart = cleanValidIsoDate(startIso);
+  const cleanEnd = cleanValidIsoDate(endIso);
+  if (!cleanStart || !cleanEnd) return 0;
+  const s = new Date(`${cleanStart}T00:00:00Z`).getTime();
+  const e = new Date(`${cleanEnd}T00:00:00Z`).getTime();
   if (Number.isNaN(s) || Number.isNaN(e)) return 0;
   return Math.round((e - s) / 86400000);
 }
@@ -245,6 +285,136 @@ function normalizeDeliveryStatus(
   return 'NO PRAZO';
 }
 
+export function normalizeElikz(value: unknown): string {
+  const s = String(value || '').trim().toUpperCase();
+  return s === 'X' ? 'X' : '';
+}
+
+export function normalizeStatusMigo(
+  rawMigo: unknown,
+  qtdRecebida: number,
+  qtdPedida: number
+): string {
+  const s = String(rawMigo || '').trim().toUpperCase();
+  if (s === 'RECEBIDO ACIMA DO PEDIDO' || s.includes('ACIMA DO PEDIDO')) {
+    return 'RECEBIDO ACIMA DO PEDIDO';
+  }
+  if (s === 'RECEBIDO' || s === 'CONCLUIDO' || s === 'CONCLUÍDO') {
+    if (qtdPedida > 0 && qtdRecebida > qtdPedida) {
+      return 'RECEBIDO ACIMA DO PEDIDO';
+    }
+    return 'RECEBIDO';
+  }
+  if (s === 'RECEBIMENTO PARCIAL' || s === 'PARCIAL') {
+    return 'RECEBIMENTO PARCIAL';
+  }
+  if (s === 'SEM RECEBIMENTO' || s === 'PENDENTE' || s === 'CANCELADO') {
+    return 'SEM RECEBIMENTO';
+  }
+  if (qtdPedida > 0 && qtdRecebida > qtdPedida) {
+    return 'RECEBIDO ACIMA DO PEDIDO';
+  }
+  if (qtdRecebida > 0 && (qtdPedida <= 0 || qtdRecebida >= qtdPedida)) {
+    return 'RECEBIDO';
+  }
+  if (qtdRecebida > 0 && qtdRecebida < qtdPedida) {
+    return 'RECEBIMENTO PARCIAL';
+  }
+  return 'SEM RECEBIMENTO';
+}
+
+export function normalizeStatusMiro(rawMiro: unknown, hasMiroDocs = false): string {
+  const s = String(rawMiro || '').trim().toUpperCase();
+  if (s === 'COM MIRO' || s === 'LANCADA' || s === 'LANÇADA' || s === 'FATURADO') {
+    return 'COM MIRO';
+  }
+  if (s === 'SEM MIRO' || s === 'PENDENTE' || s === 'CANCELADO') {
+    return 'SEM MIRO';
+  }
+  return hasMiroDocs ? 'COM MIRO' : 'SEM MIRO';
+}
+
+export function computeAuditReceiptStatus(input: {
+  statusMigo: string;
+  statusMiro: string;
+  dataDesembaraco: string;
+  elikz: string;
+}): AuditReceiptStatus {
+  const migo = String(input.statusMigo || '').trim().toUpperCase();
+  const miro = String(input.statusMiro || '').trim().toUpperCase();
+  const hasDesembaraco = Boolean(cleanValidIsoDate(input.dataDesembaraco));
+  const isClosedElikz = normalizeElikz(input.elikz) === 'X';
+
+  if (migo === 'RECEBIDO' || migo === 'RECEBIDO ACIMA DO PEDIDO') {
+    return 'Confirmed Received (MIGO)';
+  }
+  if (migo === 'RECEBIMENTO PARCIAL') {
+    return 'Partial Receipt (Open Balance)';
+  }
+  // STATUS_MIGO === "SEM RECEBIMENTO"
+  if (isClosedElikz) {
+    return 'Audit: Closed Without MIGO (ELIKZ = X)';
+  }
+  if (hasDesembaraco || miro === 'COM MIRO') {
+    return 'Action Required: Cleared/Invoiced, Missing MIGO';
+  }
+  return 'True Open / Pending Shipment';
+}
+
+const LEGACY_SEED_PEP_MAP: Record<string, string> = {
+  'PEP-0156-01': 'PRJ-156',
+  'PEP-0159-02': 'PRJ-159',
+  'PEP-WFT-10K': 'PVP-2024-0003',
+  'PEP-PBR-RO300': 'RO300-P3',
+  'PEP-FD-2834': '8Q00402',
+};
+
+export function resolveProjectPepFields(input: {
+  rawElementoPep?: unknown;
+  elementoPepInterno?: unknown;
+  descricaoElementoPep?: unknown;
+}): {
+  ELEMENTO_PEP: string;
+  ELEMENTO_PEP_INTERNO: string;
+  DESCRICAO_ELEMENTO_PEP: string;
+  projectCode: string;
+  projectDescription: string;
+  projectDisplayLabel: string;
+} {
+  const cleanToken = (val: unknown): string => {
+    if (val === null || val === undefined) return '';
+    const s = String(val).trim();
+    if (!s || s === '-' || /^0+$/.test(s) || s.toUpperCase() === 'SEM ELEMENTO PEP') return '';
+    return s;
+  };
+
+  const rawPep = cleanToken(input.rawElementoPep);
+  const interno = cleanToken(input.elementoPepInterno);
+  const desc = cleanToken(input.descricaoElementoPep);
+
+  const mappedSeedPep =
+    !rawPep && interno && LEGACY_SEED_PEP_MAP[interno] ? LEGACY_SEED_PEP_MAP[interno] : '';
+  const projectCode = rawPep || mappedSeedPep || interno || desc || 'SEM ELEMENTO PEP';
+  const projectDescription = desc;
+  const projectDisplayLabel =
+    projectCode !== 'SEM ELEMENTO PEP' &&
+    projectDescription &&
+    projectDescription.toUpperCase() !== projectCode.toUpperCase()
+      ? `${projectCode} — ${projectDescription}`
+      : projectCode !== 'SEM ELEMENTO PEP'
+        ? projectCode
+        : projectDescription || 'SEM ELEMENTO PEP';
+
+  return {
+    ELEMENTO_PEP: projectCode,
+    ELEMENTO_PEP_INTERNO: interno,
+    DESCRICAO_ELEMENTO_PEP: projectDescription,
+    projectCode,
+    projectDescription,
+    projectDisplayLabel,
+  };
+}
+
 export function normalizeFupRow(raw: Record<string, unknown>, index: number): FupItemRow {
   const rawProcStr = String(pick(raw, 'PROCESSOS_JSON') || '[]');
   const rawFiscalStr = String(pick(raw, 'DETALHES_FISCAIS_JSON') || '[]');
@@ -258,11 +428,16 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
   const financeiro = safeJsonParse<FinanceiroJson[]>(rawFinStr, []);
 
   const firstProc: ProcessDetailJson = Array.isArray(processos) && processos[0] ? processos[0] : {};
+  const lastProc: ProcessDetailJson =
+    Array.isArray(processos) && processos.length > 0
+      ? processos[processos.length - 1] || firstProc
+      : firstProc;
   const firstFiscal: FiscalDetailJson = Array.isArray(detalhesFiscais) && detalhesFiscais[0] ? detalhesFiscais[0] : {};
 
   const pedido = String(pick(raw, 'PEDIDO', 'EBELN') || '').trim();
   const itemPedido = stripLeadingZeros(pick(raw, 'ITEM_PEDIDO', 'EBELP') || '10').padStart(5, '0');
   const loekz = String(pick(raw, 'LOEKZ') || '').trim().toUpperCase();
+  const elikz = normalizeElikz(pick(raw, 'ELIKZ'));
   const statusItemSap = String(pick(raw, 'STATUS_ITEM_SAP') || (loekz === 'L' ? 'ITEM EXCLUIDO' : 'ATIVO')).trim();
 
   const qtdPedida = parseNumber(pick(raw, 'QUANTIDADE_PEDIDA', 'MENGE'));
@@ -294,12 +469,25 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
   const estoqueSoma =
     estoqueSomaRaw !== '' ? parseNumber(estoqueSomaRaw) : estoqueLivre + estoqueQual + estoqueBloq;
 
-  const acRaw = pick(raw, 'FUP_ATO_CONCESSORIO') || firstProc.NUM_ATO_CONCESS || '';
   const ultimoProc = String(
     pick(raw, 'ULTIMO_PROCESSO_IMPORTACAO', 'FUP_ULTIMO_PROCESSO', 'FUP_NUMEROS_PROCESSOS') ||
+      lastProc.NUM_PROCESSO ||
       firstProc.NUM_PROCESSO ||
       ''
   ).trim();
+
+  const matchedProc: ProcessDetailJson =
+    (Array.isArray(processos) &&
+      ultimoProc &&
+      processos.find((p) => String(p?.NUM_PROCESSO || '').trim() === ultimoProc)) ||
+    lastProc ||
+    firstProc;
+
+  const acRaw =
+    pick(raw, 'FUP_ATO_CONCESSORIO') ||
+    matchedProc.NUM_ATO_CONCESS ||
+    firstProc.NUM_ATO_CONCESS ||
+    '';
 
   const sumFiscalJson = (getter: (f: FiscalDetailJson) => unknown): number => {
     if (!Array.isArray(detalhesFiscais) || detalhesFiscais.length === 0) return 0;
@@ -323,6 +511,30 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
     rawCofins !== undefined ||
     rawIcms !== undefined ||
     (Array.isArray(detalhesFiscais) && detalhesFiscais.length > 0);
+
+  const pepFields = resolveProjectPepFields({
+    rawElementoPep: pick(raw, 'ELEMENTO PEP', 'ELEMENTO_PEP'),
+    elementoPepInterno: pick(raw, 'ELEMENTO_PEP_INTERNO', 'PS_PSP_PNR'),
+    descricaoElementoPep: pick(raw, 'DESCRICAO_ELEMENTO_PEP'),
+  });
+
+  const documentosMiro = String(
+    pick(raw, 'FUP_DOCUMENTOS_MIRO') || faturas.map((f) => f.MIRO_BELNR).filter(Boolean).join(', ')
+  ).trim();
+  const statusMigo = normalizeStatusMigo(pick(raw, 'STATUS_MIGO'), qtdRecebida, qtdPedida);
+  const statusMiro = normalizeStatusMiro(
+    pick(raw, 'STATUS_MIRO'),
+    Boolean(documentosMiro) || faturas.length > 0
+  );
+  const dataDesembaraco =
+    parseExcelDate(pick(raw, 'DATA_DESEMBARACO')) ||
+    parseExcelDate(matchedProc.DT_DESEMBARACO);
+  const auditReceiptStatus = computeAuditReceiptStatus({
+    statusMigo,
+    statusMiro,
+    dataDesembaraco,
+    elikz,
+  });
 
   return {
     id: `${pedido || 'ROW'}-${itemPedido}-${index}`,
@@ -353,22 +565,35 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
     STATUS_PRAZO_ENTREGA: statusPrazo,
     STATUS_ITEM_SAP: statusItemSap,
     LOEKZ: loekz || (statusPrazo === 'ITEM EXCLUIDO' ? 'L' : ''),
-    STATUS_MIGO: String(pick(raw, 'STATUS_MIGO') || (qtdRecebida > 0 ? 'CONCLUIDO' : 'PENDENTE')).trim(),
-    STATUS_MIRO: String(pick(raw, 'STATUS_MIRO') || (faturas.length > 0 ? 'LANCADA' : 'PENDENTE')).trim(),
+    ELIKZ: elikz,
+    STATUS_MIGO: statusMigo,
+    STATUS_MIRO: statusMiro,
+    auditReceiptStatus,
+    auditReceiptLabel: auditReceiptStatus,
     ESTOQUE_LIVRE_PLANTA_0003: estoqueLivre,
     ESTOQUE_QUALIDADE_PLANTA_0003: estoqueQual,
     ESTOQUE_BLOQUEADO_PLANTA_0003: estoqueBloq,
     ESTOQUE_SOMA_TRES_CATEGORIAS_PLANTA_0003: estoqueSoma,
 
-    ELEMENTO_PEP_INTERNO: String(pick(raw, 'ELEMENTO_PEP_INTERNO', 'PS_PSP_PNR') || '').trim(),
-    DESCRICAO_ELEMENTO_PEP: String(pick(raw, 'DESCRICAO_ELEMENTO_PEP') || '').trim(),
+    ELEMENTO_PEP: pepFields.ELEMENTO_PEP,
+    ELEMENTO_PEP_INTERNO: pepFields.ELEMENTO_PEP_INTERNO,
+    DESCRICAO_ELEMENTO_PEP: pepFields.DESCRICAO_ELEMENTO_PEP,
+    projectCode: pepFields.projectCode,
+    projectDescription: pepFields.projectDescription,
+    projectDisplayLabel: pepFields.projectDisplayLabel,
     FUP_ATO_CONCESSORIO: formatAtoConcessorio(acRaw),
 
     ULTIMO_PROCESSO_IMPORTACAO: ultimoProc,
     FUP_NUMEROS_PROCESSOS: String(pick(raw, 'FUP_NUMEROS_PROCESSOS') || ultimoProc).trim(),
-    NUM_DI: String(pick(raw, 'NUM_DI', 'FUP_DI_ULTIMO_PROCESSO') || '').trim(),
-    DATA_DI: parseExcelDate(pick(raw, 'DATA_DI')),
-    FUP_CANAL_PARAMETRIZACAO: normalizeChannel(pick(raw, 'FUP_CANAL_PARAMETRIZACAO')),
+    NUM_DI: String(
+      pick(raw, 'NUM_DI', 'FUP_DI_ULTIMO_PROCESSO') || matchedProc.NUM_DI || ''
+    ).trim(),
+    DATA_DI:
+      parseExcelDate(pick(raw, 'DATA_DI', 'FUP_DATA_DI_ULTIMO_PROCESSO')) ||
+      parseExcelDate(matchedProc.DT_DI),
+    FUP_CANAL_PARAMETRIZACAO: normalizeChannel(
+      pick(raw, 'FUP_CANAL_PARAMETRIZACAO') || matchedProc.CANAL_PARAMETRIZ
+    ),
     FUP_QUANTIDADE_DI: parseNumber(pick(raw, 'FUP_QUANTIDADE_DI')),
     CONHECIMENTO_EMBARQUE: String(
       pick(
@@ -379,6 +604,11 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
         'NUM_CONHECIMENTO',
         'BL_AWB'
       ) ||
+        matchedProc.CONHECIMENTO_EMBARQUE ||
+        matchedProc.NUM_CONHECIMENTO ||
+        matchedProc.NUM_BL ||
+        matchedProc.BL_AWB ||
+        matchedProc.NUM_MASTER ||
         firstProc.CONHECIMENTO_EMBARQUE ||
         firstProc.NUM_CONHECIMENTO ||
         firstProc.NUM_BL ||
@@ -386,20 +616,44 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
         firstProc.NUM_MASTER ||
         ''
     ).trim(),
-    FUP_INCOTERM: String(pick(raw, 'FUP_INCOTERM', 'INCO1') || '').trim().toUpperCase(),
-    FUP_TIPO_EMBARQUE: normalizeModal(pick(raw, 'FUP_TIPO_EMBARQUE')),
-    ETD: parseExcelDate(pick(raw, 'ETD', 'FUP_ETD_ULTIMO_PROCESSO')),
-    ETA: parseExcelDate(pick(raw, 'ETA', 'FUP_ETA_ULTIMO_PROCESSO')),
-    FUP_DATA_PRESENCA_CARGA: parseExcelDate(pick(raw, 'FUP_DATA_PRESENCA_CARGA')),
-    DATA_DESEMBARACO: parseExcelDate(pick(raw, 'DATA_DESEMBARACO')),
-    DATA_ENTREGA_MFX: parseExcelDate(pick(raw, 'DATA_ENTREGA_MFX')),
+    FUP_INCOTERM: String(
+      pick(raw, 'FUP_INCOTERM', 'INCO1') || matchedProc.INCO1 || ''
+    )
+      .trim()
+      .toUpperCase(),
+    FUP_TIPO_EMBARQUE: normalizeModal(
+      pick(raw, 'FUP_TIPO_EMBARQUE') || matchedProc.TIPO_EMBARQUE
+    ),
+    ETD:
+      parseExcelDate(pick(raw, 'ETD', 'FUP_ETD_ULTIMO_PROCESSO')) ||
+      parseExcelDate(matchedProc.DT_CONFIRM_EMBARQUE) ||
+      parseExcelDate(matchedProc.DT_PREV_EMBARQUE),
+    ETA:
+      parseExcelDate(pick(raw, 'ETA', 'FUP_ETA_ULTIMO_PROCESSO')) ||
+      parseExcelDate(matchedProc.DT_EFET_CHEG) ||
+      parseExcelDate(matchedProc.DT_PREV_CHEG_NAV),
+    FUP_DATA_PRESENCA_CARGA:
+      parseExcelDate(pick(raw, 'FUP_DATA_PRESENCA_CARGA')) ||
+      parseExcelDate(matchedProc.DATA_PRES_CARGA),
+    DATA_DESEMBARACO: dataDesembaraco,
+    DATA_ENTREGA_MFX:
+      parseExcelDate(pick(raw, 'DATA_ENTREGA_MFX')) ||
+      parseExcelDate(matchedProc.DATA_ENTREGA_MFX) ||
+      parseExcelDate(matchedProc.DT_CARGA_NAC) ||
+      parseExcelDate(matchedProc.DATA_LIB_RECEB),
 
     FUP_VALOR_ADUANEIRO:
       rawVa !== undefined ? parseNumber(rawVa) : sumFiscalJson((f) => f.VALOR_ADUANEIRO),
     FUP_VALOR_MERCADORIA: parseNumber(pick(raw, 'FUP_VALOR_MERCADORIA')),
-    FUP_VALOR_FOB_REAIS_PROCESSO: parseNumber(pick(raw, 'FUP_VALOR_FOB_REAIS_PROCESSO')),
-    FUP_TAXA_DOLAR_PROCESSO: parseNumber(pick(raw, 'FUP_TAXA_DOLAR_PROCESSO')),
-    FUP_TAXA_EURO_PROCESSO: parseNumber(pick(raw, 'FUP_TAXA_EURO_PROCESSO')),
+    FUP_VALOR_FOB_REAIS_PROCESSO:
+      parseNumber(pick(raw, 'FUP_VALOR_FOB_REAIS_PROCESSO')) ||
+      parseNumber(matchedProc.VALOR_FOB_REAIS),
+    FUP_TAXA_DOLAR_PROCESSO:
+      parseNumber(pick(raw, 'FUP_TAXA_DOLAR_PROCESSO')) ||
+      parseNumber(matchedProc.TAXA_DOLAR),
+    FUP_TAXA_EURO_PROCESSO:
+      parseNumber(pick(raw, 'FUP_TAXA_EURO_PROCESSO')) ||
+      parseNumber(matchedProc.TAXA_EURO),
     FUP_TOTAL_II_ITEM: rawIi !== undefined ? parseNumber(rawIi) : sumFiscalJson((f) => f.II),
     FUP_TOTAL_IPI_ITEM: rawIpi !== undefined ? parseNumber(rawIpi) : sumFiscalJson((f) => f.IPI),
     FUP_TOTAL_PIS_ITEM: rawPis !== undefined ? parseNumber(rawPis) : sumFiscalJson((f) => f.PIS),
@@ -416,13 +670,17 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
       rawSeguroFiscal !== undefined
         ? parseNumber(rawSeguroFiscal)
         : sumFiscalJson((f) => f.SEGURO_FISCAL),
-    FUP_ARMAZENAGEM_PROCESSO: parseNumber(pick(raw, 'FUP_ARMAZENAGEM_PROCESSO')),
-    FUP_AFRMM_PROCESSO: parseNumber(pick(raw, 'FUP_AFRMM_PROCESSO')),
-    FUP_CAPATAZIA_PROCESSO: parseNumber(pick(raw, 'FUP_CAPATAZIA_PROCESSO')),
+    FUP_ARMAZENAGEM_PROCESSO:
+      parseNumber(pick(raw, 'FUP_ARMAZENAGEM_PROCESSO')) ||
+      parseNumber(matchedProc.ARMAZENAGEM),
+    FUP_AFRMM_PROCESSO:
+      parseNumber(pick(raw, 'FUP_AFRMM_PROCESSO')) ||
+      parseNumber(matchedProc.AFRMM),
+    FUP_CAPATAZIA_PROCESSO:
+      parseNumber(pick(raw, 'FUP_CAPATAZIA_PROCESSO')) ||
+      parseNumber(matchedProc.CAPATAZIA),
     hasExplicitSapTaxes,
-    FUP_DOCUMENTOS_MIRO: String(
-      pick(raw, 'FUP_DOCUMENTOS_MIRO') || faturas.map((f) => f.MIRO_BELNR).filter(Boolean).join(', ')
-    ).trim(),
+    FUP_DOCUMENTOS_MIRO: documentosMiro,
     DATA_ULTIMA_MIRO: parseExcelDate(pick(raw, 'DATA_ULTIMA_MIRO') || faturas[0]?.BUDAT || faturas[0]?.BLDAT),
     FUP_DOCUMENTOS_FI: String(
       pick(raw, 'FUP_DOCUMENTOS_FI') || financeiro.map((f) => f.FI_BELNR).filter(Boolean).join(', ')
@@ -464,9 +722,157 @@ export function parseFupWorkbook(buffer: ArrayBuffer): {
 
   const sheet = wb.Sheets[targetSheetName];
   const rawRows = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
+  const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
+  const headerRow = Array.isArray(aoa[0]) ? aoa[0] : [];
+  const colFmHeader = String(headerRow[168] ?? '').trim();
+
   const items = rawRows
+    .map((row, idx) => {
+      // Support positional Column FM (0-based index 168 / 169th column) when ELEMENTO PEP header is at FM
+      const hasPepHeader =
+        pickDefined(row, 'ELEMENTO PEP', 'ELEMENTO_PEP') !== undefined;
+      if (!hasPepHeader && Array.isArray(aoa[idx + 1]) && aoa[idx + 1].length > 168) {
+        const fmVal = aoa[idx + 1][168];
+        if (
+          fmVal !== undefined &&
+          fmVal !== null &&
+          fmVal !== '' &&
+          (!colFmHeader || colFmHeader.toUpperCase().includes('PEP'))
+        ) {
+          return { ...row, 'ELEMENTO PEP': fmVal };
+        }
+      }
+      return row;
+    })
     .filter((row) => Object.values(row).some((v) => v !== '' && v !== null && v !== undefined))
     .map((row, idx) => normalizeFupRow(row, idx));
 
   return { items, sheetName: targetSheetName };
 }
+
+export function sanitizeHydratedFupRows(rows: FupItemRow[]): FupItemRow[] {
+  if (!Array.isArray(rows)) return [];
+  return rows.map((item) => {
+    const processos = Array.isArray(item.processos)
+      ? item.processos
+      : safeJsonParse<ProcessDetailJson[]>(item.rawJsonStrings?.PROCESSOS_JSON, []);
+    const firstProc: ProcessDetailJson = processos[0] || {};
+    const lastProc: ProcessDetailJson =
+      processos.length > 0 ? processos[processos.length - 1] || firstProc : firstProc;
+    const ultimoProc = (
+      item.ULTIMO_PROCESSO_IMPORTACAO ||
+      lastProc.NUM_PROCESSO ||
+      firstProc.NUM_PROCESSO ||
+      ''
+    ).trim();
+    const matchedProc: ProcessDetailJson =
+      (ultimoProc &&
+        processos.find((p) => String(p?.NUM_PROCESSO || '').trim() === ultimoProc)) ||
+      lastProc ||
+      firstProc;
+
+    const rawRecord = item as unknown as Record<string, unknown>;
+    const pepFields = resolveProjectPepFields({
+      rawElementoPep:
+        item.ELEMENTO_PEP ||
+        item.projectCode ||
+        rawRecord['ELEMENTO PEP'] ||
+        rawRecord['ELEMENTO_PEP'],
+      elementoPepInterno: item.ELEMENTO_PEP_INTERNO,
+      descricaoElementoPep: item.DESCRICAO_ELEMENTO_PEP || item.projectDescription,
+    });
+
+    const elikz = normalizeElikz(item.ELIKZ ?? rawRecord['ELIKZ']);
+    const statusMigo = normalizeStatusMigo(
+      item.STATUS_MIGO,
+      item.QUANTIDADE_RECEBIDA_LIQUIDA,
+      item.QUANTIDADE_PEDIDA
+    );
+    const statusMiro = normalizeStatusMiro(
+      item.STATUS_MIRO,
+      Boolean(item.FUP_DOCUMENTOS_MIRO) || (Array.isArray(item.faturas) && item.faturas.length > 0)
+    );
+    const dataDesembaraco =
+      cleanValidIsoDate(item.DATA_DESEMBARACO) ||
+      cleanValidIsoDate(matchedProc.DT_DESEMBARACO);
+    const auditReceiptStatus = computeAuditReceiptStatus({
+      statusMigo,
+      statusMiro,
+      dataDesembaraco,
+      elikz,
+    });
+
+    return {
+      ...item,
+      ELIKZ: elikz,
+      STATUS_MIGO: statusMigo,
+      STATUS_MIRO: statusMiro,
+      auditReceiptStatus,
+      auditReceiptLabel: auditReceiptStatus,
+      ELEMENTO_PEP: pepFields.ELEMENTO_PEP,
+      ELEMENTO_PEP_INTERNO: pepFields.ELEMENTO_PEP_INTERNO,
+      DESCRICAO_ELEMENTO_PEP: pepFields.DESCRICAO_ELEMENTO_PEP,
+      projectCode: pepFields.projectCode,
+      projectDescription: pepFields.projectDescription,
+      projectDisplayLabel: pepFields.projectDisplayLabel,
+      ULTIMO_PROCESSO_IMPORTACAO: ultimoProc,
+      DATA_PEDIDO: cleanValidIsoDate(item.DATA_PEDIDO),
+      DATA_PROGRAMACAO_FORNECIMENTO: cleanValidIsoDate(item.DATA_PROGRAMACAO_FORNECIMENTO),
+      DATA_ENTREGA_PREVISTA: cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA),
+      ULTIMA_DATA_RECEBIMENTO: cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO),
+      DATA_ULTIMA_MIRO: cleanValidIsoDate(item.DATA_ULTIMA_MIRO),
+      FUP_ATO_CONCESSORIO:
+        formatAtoConcessorio(item.FUP_ATO_CONCESSORIO) ||
+        formatAtoConcessorio(matchedProc.NUM_ATO_CONCESS),
+      NUM_DI: (item.NUM_DI || matchedProc.NUM_DI || '').trim(),
+      DATA_DI: cleanValidIsoDate(item.DATA_DI) || cleanValidIsoDate(matchedProc.DT_DI),
+      FUP_CANAL_PARAMETRIZACAO:
+        normalizeChannel(item.FUP_CANAL_PARAMETRIZACAO) ||
+        normalizeChannel(matchedProc.CANAL_PARAMETRIZ),
+      CONHECIMENTO_EMBARQUE: (
+        item.CONHECIMENTO_EMBARQUE ||
+        matchedProc.CONHECIMENTO_EMBARQUE ||
+        matchedProc.NUM_CONHECIMENTO ||
+        matchedProc.NUM_BL ||
+        matchedProc.BL_AWB ||
+        matchedProc.NUM_MASTER ||
+        ''
+      ).trim(),
+      FUP_INCOTERM: (item.FUP_INCOTERM || matchedProc.INCO1 || '').trim().toUpperCase(),
+      FUP_TIPO_EMBARQUE:
+        normalizeModal(item.FUP_TIPO_EMBARQUE) || normalizeModal(matchedProc.TIPO_EMBARQUE),
+      ETD:
+        cleanValidIsoDate(item.ETD) ||
+        cleanValidIsoDate(matchedProc.DT_CONFIRM_EMBARQUE) ||
+        cleanValidIsoDate(matchedProc.DT_PREV_EMBARQUE),
+      ETA:
+        cleanValidIsoDate(item.ETA) ||
+        cleanValidIsoDate(matchedProc.DT_EFET_CHEG) ||
+        cleanValidIsoDate(matchedProc.DT_PREV_CHEG_NAV),
+      FUP_DATA_PRESENCA_CARGA:
+        cleanValidIsoDate(item.FUP_DATA_PRESENCA_CARGA) ||
+        cleanValidIsoDate(matchedProc.DATA_PRES_CARGA),
+      DATA_DESEMBARACO: dataDesembaraco,
+      DATA_ENTREGA_MFX:
+        cleanValidIsoDate(item.DATA_ENTREGA_MFX) ||
+        cleanValidIsoDate(matchedProc.DATA_ENTREGA_MFX) ||
+        cleanValidIsoDate(matchedProc.DT_CARGA_NAC) ||
+        cleanValidIsoDate(matchedProc.DATA_LIB_RECEB),
+      FUP_VALOR_FOB_REAIS_PROCESSO:
+        parseNumber(item.FUP_VALOR_FOB_REAIS_PROCESSO) ||
+        parseNumber(matchedProc.VALOR_FOB_REAIS),
+      FUP_TAXA_DOLAR_PROCESSO:
+        parseNumber(item.FUP_TAXA_DOLAR_PROCESSO) || parseNumber(matchedProc.TAXA_DOLAR),
+      FUP_TAXA_EURO_PROCESSO:
+        parseNumber(item.FUP_TAXA_EURO_PROCESSO) || parseNumber(matchedProc.TAXA_EURO),
+      FUP_ARMAZENAGEM_PROCESSO:
+        parseNumber(item.FUP_ARMAZENAGEM_PROCESSO) || parseNumber(matchedProc.ARMAZENAGEM),
+      FUP_AFRMM_PROCESSO:
+        parseNumber(item.FUP_AFRMM_PROCESSO) || parseNumber(matchedProc.AFRMM),
+      FUP_CAPATAZIA_PROCESSO:
+        parseNumber(item.FUP_CAPATAZIA_PROCESSO) || parseNumber(matchedProc.CAPATAZIA),
+      processos,
+    };
+  });
+}
+
