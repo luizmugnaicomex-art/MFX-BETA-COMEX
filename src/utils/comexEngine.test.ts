@@ -12,8 +12,10 @@ import {
   stripLeadingZeros,
 } from './sapParser';
 import {
+  addDaysToIsoDate,
   buildCashFlowData,
   buildDrawbackAnalytics,
+  buildFinancialCashFlowReport,
   buildMaterialAnalytics,
   buildNumerarioAnalysis,
   buildOrderStatusMatrix,
@@ -21,19 +23,25 @@ import {
   buildShipmentProcesses,
   buildShipmentWorthinessAnalysis,
   calculateBrazilianImportTaxes,
+  cleanClearingDoc,
   computeDirectorChartMetrics,
   computeExecutiveKpis,
   detectSimilarMaterials,
   extractAvailableYears,
   filterFupItems,
+  formatPaymentMonthLabel,
   getMatrixItemPendingQty,
   inferShipmentStatus,
   isDeletedMatrixItem,
   isItemOrOrderReceived,
   parseContainerCounts,
+  parseZtermDays,
   resolveItemFilterDate,
 } from './comexEngine';
-import { buildOrderStatusMatrixAoa } from './exportReports';
+import {
+  buildFinancialDepartmentWorkbookSheets,
+  buildOrderStatusMatrixAoa,
+} from './exportReports';
 import type { ComexFilters } from '../types/comex';
 import { INITIAL_MFX_SEED_DATA } from '../data/mfxSeedData';
 
@@ -1452,5 +1460,155 @@ test('isItemOrOrderReceived and buildOrderStatusMatrix Pending-Only mode prune M
     2000
   );
 });
+
+test('buildFinancialCashFlowReport & buildFinancialDepartmentWorkbookSheets separate Bucket 1 (FI/MIRO), Bucket 2 (Shipped MFX), and Bucket 3 (Open POs), support nested ITENS_FINANCEIROS, FX simulator, inline payment term overrides, and 3-tab Financial Department export', () => {
+  // 1. Helpers verification
+  assert.equal(cleanClearingDoc('0000000000'), '');
+  assert.equal(cleanClearingDoc('-'), '');
+  assert.equal(cleanClearingDoc('1500009912'), '1500009912');
+  assert.equal(parseZtermDays('Z030', 30), 30);
+  assert.equal(parseZtermDays('Z060', 30), 60);
+  assert.equal(parseZtermDays('ZUTL', 30), 0);
+  assert.equal(parseZtermDays('0001', 30), 0);
+  assert.equal(addDaysToIsoDate('2026-12-20', 30), '2027-01-19');
+  assert.equal(formatPaymentMonthLabel('2026-12', 'pt-BR'), 'Dez/2026');
+  assert.equal(formatPaymentMonthLabel('2027-01', 'pt-BR'), 'Jan/2027');
+
+  // 2. Test on INITIAL_MFX_SEED_DATA with fixed referenceTodayIso = '2026-12-01'
+  const active = filterFupItems(INITIAL_MFX_SEED_DATA, BASE_FILTERS);
+  const processes = buildShipmentProcesses(active, {});
+  const report = buildFinancialCashFlowReport(active, processes, {
+    referenceTodayIso: '2026-12-01',
+    defaultOpenPoTermDays: 30,
+  });
+
+  // Every line in ledger must have supplierName (NOME_FORNECEDOR) and elementoPep
+  assert.ok(report.ledger.length >= 6);
+  for (const line of report.ledger) {
+    assert.ok(line.supplierName && line.supplierName !== '-', `Missing supplierName on ${line.id}`);
+    assert.ok(line.elementoPep && line.elementoPep.length > 0, `Missing elementoPep on ${line.id}`);
+  }
+
+  // Bucket 1: Posted unpaid FI/MIRO invoices (PO 4500001105 BEAVER, PO 4500001129 SIEMENS, PO 4500001134 WALTHER, PO 6000000019 PARKER)
+  // Note: PO 4500001082 (TRATOS CAVI) has AUGBL='2000011200' / STATUS='PAGO' so it must NOT be in Bucket 1
+  assert.equal(report.bucket1Lines.length, 4);
+  assert.ok(!report.bucket1Lines.some((l) => l.poNumber === '4500001082'));
+
+  // SIEMENS (NETDT 2026-04-07) and BEAVER (NETDT 2026-11-28) are before 2026-12-01 -> VENCIDO
+  const siemensB1 = report.bucket1Lines.find((l) => l.poNumber === '4500001129');
+  assert.ok(siemensB1);
+  assert.equal(siemensB1.supplierName, 'SIEMENS ENERGY LIMITED');
+  assert.equal(siemensB1.status, 'VENCIDO');
+  assert.equal(siemensB1.isOverdue, true);
+  assert.equal(siemensB1.pivotColKey, 'OVERDUE');
+
+  // WALTHER (NETDT 2026-12-05) and PARKER (NETDT 2026-12-07) are in Dec/2026 -> A VENCER
+  const waltherB1 = report.bucket1Lines.find((l) => l.poNumber === '4500001134');
+  assert.ok(waltherB1);
+  assert.equal(waltherB1.supplierName, 'WALTHER PRAZISION');
+  assert.equal(waltherB1.status, 'A VENCER');
+  assert.equal(waltherB1.paymentMonthKey, '2026-12');
+  assert.equal(waltherB1.paymentMonthLabel, 'Dez/2026');
+
+  // Bucket 3: Open POs not yet shipped (PO 4500001146 MAYER & CIE + PO 6000000015 TUBIFLEX SPA)
+  assert.equal(report.bucket3Lines.length, 2);
+  const mayerPo = report.bucket3Lines.find((l) => l.poNumber === '4500001146');
+  assert.ok(mayerPo);
+  assert.equal(mayerPo.supplierName, 'MAYER & CIE');
+  assert.equal(mayerPo.elementoPep, 'PRJ-156');
+  assert.equal(mayerPo.originalAmount, 37000);
+  // EINDT 2026-12-20 + 30d default ZTERM -> 2027-01-19 -> Jan/2027
+  assert.equal(mayerPo.dueDateIso, '2027-01-19');
+  assert.equal(mayerPo.paymentMonthKey, '2027-01');
+  assert.equal(mayerPo.paymentMonthLabel, 'Jan/2027');
+
+  const tubiflexPo = report.bucket3Lines.find((l) => l.poNumber === '6000000015');
+  assert.ok(tubiflexPo);
+  assert.equal(tubiflexPo.supplierName, 'TUBIFLEX SPA');
+  assert.equal(tubiflexPo.pendingQty, 1200);
+  assert.equal(tubiflexPo.originalAmount, 26400); // 1200 open * 22 USD
+
+  // 3. Test nested ITENS_FINANCEIROS parsing + ZTERM + FX simulator + inline payment date override
+  const nestedFinRow = normalizeFupRow(
+    {
+      PEDIDO: '4500099100',
+      ITEM_PEDIDO: '10',
+      FORNECEDOR: '0000100999',
+      NOME_FORNECEDOR: 'ROLLS-ROYCE SUBSEA UK',
+      'ELEMENTO PEP': 'PVP-2026-990',
+      DESCRICAO_ELEMENTO_PEP: 'SUBSEA UMBILICAL UK',
+      MATERIAL: '77001100',
+      DESCRICAO_MATERIAL: 'VALVULA SUBSEA GBP',
+      QUANTIDADE_PEDIDA: 2,
+      QUANTIDADE_PENDENTE: 2,
+      PRECO_UNITARIO: 15000,
+      VALOR_LIQUIDO: 30000,
+      MOEDA: 'GBP',
+      ZTERM: 'Z045',
+      FINANCEIRO_JSON: JSON.stringify([
+        {
+          MIRO_BELNR: '5105699100',
+          ITENS_FINANCEIROS: [
+            {
+              FI_BELNR: '1900099100',
+              WRBTR: 10000,
+              FI_WAERS: 'GBP',
+              ZFBDT: '2026-12-01',
+              ZBD1T: 30,
+              NETDT: '',
+              AUGBL: '0000000000',
+            },
+          ],
+        },
+      ]),
+    },
+    0
+  );
+
+  const customReport = buildFinancialCashFlowReport([nestedFinRow], [], {
+    referenceTodayIso: '2026-12-01',
+    fxRates: { USD: 5.8, EUR: 6.3, GBP: 7.5 },
+    useCustomFx: true,
+  });
+
+  // Bucket 1 has the 10,000 GBP nested FI invoice (ZFBDT 2026-12-01 + 30d = 2026-12-31 -> Dez/2026)
+  assert.equal(customReport.bucket1Lines.length, 1);
+  assert.equal(customReport.bucket1Lines[0].supplierName, 'ROLLS-ROYCE SUBSEA UK');
+  assert.equal(customReport.bucket1Lines[0].originalAmount, 10000);
+  assert.equal(customReport.bucket1Lines[0].estimatedBrl, 75000); // 10,000 * 7.50 GBP
+  assert.equal(customReport.bucket1Lines[0].dueDateIso, '2026-12-31');
+
+  // Bucket 3 has the remaining unbilled open PO balance (30,000 - 10,000 = 20,000 GBP) so total is never double-counted
+  assert.equal(customReport.bucket3Lines.length, 1);
+  assert.equal(customReport.bucket3Lines[0].originalAmount, 20000);
+  assert.equal(customReport.bucket3Lines[0].estimatedBrl, 150000); // 20,000 * 7.50 GBP
+  assert.equal(customReport.bucket3Lines[0].termDays, 45); // Parsed from Z045
+  assert.equal(customReport.kpis.totalPendingAllBrl, 225000);
+
+  // Test inline payment due date override moves the Bucket 3 line to Mar/2027
+  const b3LineId = customReport.bucket3Lines[0].id;
+  const overriddenReport = buildFinancialCashFlowReport([nestedFinRow], [], {
+    referenceTodayIso: '2026-12-01',
+    fxRates: { USD: 5.8, EUR: 6.3, GBP: 7.5 },
+    useCustomFx: true,
+    paymentOverrides: {
+      [b3LineId]: { dueDate: '2027-03-15' },
+    },
+  });
+  assert.equal(overriddenReport.bucket3Lines[0].dueDateIso, '2027-03-15');
+  assert.equal(overriddenReport.bucket3Lines[0].paymentMonthKey, '2027-03');
+  assert.equal(overriddenReport.bucket3Lines[0].paymentMonthLabel, 'Mar/2027');
+
+  // 4. Verify 3-Tab Financial Department Workbook generator
+  const sheets = buildFinancialDepartmentWorkbookSheets(report, processes);
+  assert.ok(sheets.resumoMensalRows.length >= 6); // 5 suppliers + 1 TOTAL row
+  assert.equal(
+    sheets.resumoMensalRows[sheets.resumoMensalRows.length - 1]['Fornecedor (NOME_FORNECEDOR)'],
+    'TOTAL MENSAL (BRL)'
+  );
+  assert.equal(sheets.posAbertosEmbarcadosRows.length, report.ledger.length);
+  assert.equal(sheets.custosEmbarquesRows.length, processes.length);
+});
+
 
 

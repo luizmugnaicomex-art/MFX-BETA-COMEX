@@ -14,7 +14,10 @@ import type {
   DrawbackItemGovernance,
   DrawbackPepTraceabilityRow,
   EngineeringGateStatus,
+  FinancialCashFlowLine,
+  FinancialCashFlowReportResult,
   FupItemRow,
+  FxSimulatorRates,
   KraljicOverride,
   KraljicQuadrant,
   MaterialAnalyticsResult,
@@ -23,6 +26,7 @@ import type {
   MatrixColumnMeta,
   MatrixMaterialRow,
   MatrixProjectSection,
+  MonthlyCashFlowChartPoint,
   NumerarioAnalysisResult,
   NumerarioCostLine,
   NumerarioFinanceStatus,
@@ -31,6 +35,8 @@ import type {
   NumerarioTaxRegime,
   OrderStatusMatrixData,
   PartnerScorecard,
+  PaymentLineOverride,
+  PivotMonthColumn,
   PqrClass,
   ProcessDetailJson,
   ShipmentAirEvaluation,
@@ -46,6 +52,8 @@ import type {
   SimilarMaterialGroup,
   SimilarMatchTier,
   SimilarPairEvidence,
+  SupplierMonthlyPivotRow,
+  SupplierPendingSummaryRow,
   SwotData,
 } from '../types/comex';
 import {
@@ -1675,9 +1683,9 @@ export function buildCashFlowData(
           dueDate: dueIso || item.DATA_ENTREGA_PREVISTA,
           clearingDate: fin.AUGDT || '',
           clearingDoc: fin.AUGBL || '',
-          amount: fin.WRBTR,
+          amount: fin.WRBTR || 0,
           currency: curr,
-          amountBrl: fin.WRBTR * finRate,
+          amountBrl: (fin.WRBTR || 0) * finRate,
           status,
           category: 'Fatura Fornecedor (Material)',
         });
@@ -6011,4 +6019,1146 @@ export function buildDrawbackAnalytics(
     pepTraceability,
   };
 }
+
+export const DEFAULT_FX_SIMULATOR_RATES: FxSimulatorRates = {
+  USD: 5.65,
+  EUR: 6.12,
+  GBP: 7.25,
+};
+
+export function cleanClearingDoc(val: unknown): string {
+  if (val === undefined || val === null) return '';
+  const s = String(val).trim();
+  if (!s || s === '-' || /^0+([,./\s-]0+)*$/.test(s)) return '';
+  return s;
+}
+
+export function parseZtermDays(zterm: unknown, defaultDays = 30): number {
+  if (zterm === undefined || zterm === null) return Math.max(0, Math.round(defaultDays));
+  if (typeof zterm === 'number' && Number.isFinite(zterm)) {
+    return Math.max(0, Math.round(zterm));
+  }
+  const s = String(zterm).trim().toUpperCase();
+  if (!s || s === '-') return Math.max(0, Math.round(defaultDays));
+  if (
+    s === 'ZUTL' ||
+    s === '0001' ||
+    s === 'Z000' ||
+    s.includes('ADV') ||
+    s.includes('VISTA') ||
+    s.includes('IMMED') ||
+    s.includes('ANTEC')
+  ) {
+    return 0;
+  }
+  const numMatch = s.match(/(\d{1,3})/);
+  if (numMatch) {
+    const parsed = Number(numMatch[1]);
+    if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 365) {
+      return parsed;
+    }
+  }
+  return Math.max(0, Math.round(defaultDays));
+}
+
+export function addDaysToIsoDate(isoDate: string, days: number): string {
+  const clean = cleanValidIsoDate(isoDate);
+  if (!clean) return '';
+  const safeDays = Number.isFinite(days) ? Math.round(days) : 0;
+  if (safeDays === 0) return clean;
+  const d = new Date(`${clean}T00:00:00Z`);
+  if (Number.isNaN(d.getTime())) return clean;
+  d.setUTCDate(d.getUTCDate() + safeDays);
+  return d.toISOString().slice(0, 10);
+}
+
+const PT_MONTH_ABBR = [
+  'Jan',
+  'Fev',
+  'Mar',
+  'Abr',
+  'Mai',
+  'Jun',
+  'Jul',
+  'Ago',
+  'Set',
+  'Out',
+  'Nov',
+  'Dez',
+];
+
+const EN_MONTH_ABBR = [
+  'Jan',
+  'Feb',
+  'Mar',
+  'Apr',
+  'May',
+  'Jun',
+  'Jul',
+  'Aug',
+  'Sep',
+  'Oct',
+  'Nov',
+  'Dec',
+];
+
+const IT_MONTH_ABBR = [
+  'Gen',
+  'Feb',
+  'Mar',
+  'Apr',
+  'Mag',
+  'Giu',
+  'Lug',
+  'Ago',
+  'Set',
+  'Ott',
+  'Nov',
+  'Dic',
+];
+
+export function formatPaymentMonthLabel(
+  ym: string,
+  lang: 'pt-BR' | 'pt' | 'en' | 'it' = 'pt-BR'
+): string {
+  const m = (ym || '').match(/^(\d{4})-(\d{2})/);
+  if (!m) return ym || 'TBD';
+  const year = m[1];
+  const monthIdx = Number(m[2]) - 1;
+  const list =
+    lang === 'en' ? EN_MONTH_ABBR : lang === 'it' ? IT_MONTH_ABBR : PT_MONTH_ABBR;
+  const abbr = list[monthIdx] || m[2];
+  return `${abbr}/${year}`;
+}
+
+interface NormalizedFinItem {
+  fiDoc: string;
+  miroDoc: string;
+  amount: number;
+  currency: string;
+  zfbdtIso: string;
+  zbd1tDays: number;
+  zterm: string;
+  netdtIso: string;
+  augbl: string;
+  augdtIso: string;
+  statusRaw: string;
+}
+
+function extractNormalizedFinItems(item: FupItemRow): NormalizedFinItem[] {
+  const results: NormalizedFinItem[] = [];
+  if (!Array.isArray(item.financeiro)) return results;
+
+  for (const fin of item.financeiro) {
+    if (!fin || typeof fin !== 'object') continue;
+    const rec = fin as unknown as Record<string, unknown>;
+    const parentMiro = String(rec.MIRO_BELNR || '').trim();
+    const nested = Array.isArray(rec.ITENS_FINANCEIROS)
+      ? (rec.ITENS_FINANCEIROS as Array<Record<string, unknown>>)
+      : null;
+
+    if (nested && nested.length > 0) {
+      for (const sub of nested) {
+        if (!sub || typeof sub !== 'object') continue;
+        const fiDoc = stripLeadingZeros(sub.FI_BELNR || sub.BELNR || rec.FI_BELNR || '');
+        const miroDoc = stripLeadingZeros(sub.MIRO_BELNR || parentMiro || '');
+        const amount = parseNumber(sub.WRBTR ?? sub.DMBTR ?? rec.WRBTR);
+        const currency = String(
+          sub.FI_WAERS || sub.WAERS || rec.FI_WAERS || rec.WAERS || item.MOEDA || 'USD'
+        )
+          .trim()
+          .toUpperCase();
+        const zfbdtIso = cleanValidIsoDate(sub.ZFBDT || rec.ZFBDT);
+        const zbd1tDays = parseNumber(sub.ZBD1T ?? rec.ZBD1T);
+        const zterm = String(sub.ZTERM || rec.ZTERM || item.ZTERM || '').trim();
+        const netdtRaw = cleanValidIsoDate(sub.NETDT || rec.NETDT);
+        const netdtIso =
+          netdtRaw || (zfbdtIso ? addDaysToIsoDate(zfbdtIso, zbd1tDays) : '');
+        const augbl = cleanClearingDoc(sub.AUGBL ?? rec.AUGBL);
+        const augdtIso = cleanValidIsoDate(sub.AUGDT || rec.AUGDT);
+        const statusRaw = String(sub.STATUS || rec.STATUS || '')
+          .trim()
+          .toUpperCase();
+        results.push({
+          fiDoc,
+          miroDoc,
+          amount,
+          currency,
+          zfbdtIso,
+          zbd1tDays,
+          zterm,
+          netdtIso,
+          augbl,
+          augdtIso,
+          statusRaw,
+        });
+      }
+    } else {
+      const fiDoc = stripLeadingZeros(rec.FI_BELNR || rec.BELNR || '');
+      const miroDoc = stripLeadingZeros(rec.MIRO_BELNR || '');
+      const amount = parseNumber(rec.WRBTR ?? rec.DMBTR);
+      const currency = String(rec.FI_WAERS || rec.WAERS || item.MOEDA || 'USD')
+        .trim()
+        .toUpperCase();
+      const zfbdtIso = cleanValidIsoDate(rec.ZFBDT);
+      const zbd1tDays = parseNumber(rec.ZBD1T);
+      const zterm = String(rec.ZTERM || item.ZTERM || '').trim();
+      const netdtRaw = cleanValidIsoDate(rec.NETDT);
+      const netdtIso =
+        netdtRaw || (zfbdtIso ? addDaysToIsoDate(zfbdtIso, zbd1tDays) : '');
+      const augbl = cleanClearingDoc(rec.AUGBL);
+      const augdtIso = cleanValidIsoDate(rec.AUGDT);
+      const statusRaw = String(rec.STATUS || '')
+        .trim()
+        .toUpperCase();
+      results.push({
+        fiDoc,
+        miroDoc,
+        amount,
+        currency,
+        zfbdtIso,
+        zbd1tDays,
+        zterm,
+        netdtIso,
+        augbl,
+        augdtIso,
+        statusRaw,
+      });
+    }
+  }
+  return results;
+}
+
+export function buildFinancialCashFlowReport(
+  items: FupItemRow[],
+  processes: ShipmentProcessRow[],
+  options?: {
+    fxRates?: Partial<FxSimulatorRates>;
+    useCustomFx?: boolean;
+    defaultOpenPoTermDays?: number;
+    paymentOverrides?: Record<string, PaymentLineOverride>;
+    referenceTodayIso?: string;
+    lang?: 'pt-BR' | 'pt' | 'en' | 'it';
+  }
+): FinancialCashFlowReportResult {
+  const round2 = (n: number) => Math.round((Number.isFinite(n) ? n : 0) * 100) / 100;
+  const fxRates: FxSimulatorRates = {
+    USD:
+      options?.fxRates?.USD && options.fxRates.USD > 0
+        ? options.fxRates.USD
+        : DEFAULT_FX_SIMULATOR_RATES.USD,
+    EUR:
+      options?.fxRates?.EUR && options.fxRates.EUR > 0
+        ? options.fxRates.EUR
+        : DEFAULT_FX_SIMULATOR_RATES.EUR,
+    GBP:
+      options?.fxRates?.GBP && options.fxRates.GBP > 0
+        ? options.fxRates.GBP
+        : DEFAULT_FX_SIMULATOR_RATES.GBP,
+  };
+  const useCustomFx = Boolean(options?.useCustomFx);
+  const defaultOpenPoTermDays =
+    options?.defaultOpenPoTermDays !== undefined ? options.defaultOpenPoTermDays : 30;
+  const paymentOverrides = options?.paymentOverrides || {};
+  const todayIso =
+    cleanValidIsoDate(options?.referenceTodayIso) ||
+    new Date().toISOString().slice(0, 10);
+  const currentYm = todayIso.slice(0, 7);
+  const lang = options?.lang || 'pt-BR';
+
+  const resolveFxRate = (currency: string, item?: FupItemRow): number => {
+    const curr = (currency || 'USD').trim().toUpperCase();
+    if (curr === 'BRL') return 1;
+    if (useCustomFx) {
+      if (curr === 'EUR') return fxRates.EUR;
+      if (curr === 'GBP') return fxRates.GBP;
+      return fxRates.USD;
+    }
+    if (curr === 'EUR') {
+      return item && item.FUP_TAXA_EURO_PROCESSO > 0
+        ? item.FUP_TAXA_EURO_PROCESSO
+        : fxRates.EUR;
+    }
+    if (curr === 'GBP') {
+      return fxRates.GBP;
+    }
+    return item && item.FUP_TAXA_DOLAR_PROCESSO > 0
+      ? item.FUP_TAXA_DOLAR_PROCESSO
+      : fxRates.USD;
+  };
+
+  // Active non-deleted items
+  const activeItems = items.filter((item) => !isDeletedMatrixItem(item));
+
+  const processByRef = new Map<string, ShipmentProcessRow>();
+  for (const proc of processes) {
+    processByRef.set(proc.ref, proc);
+  }
+
+  const bucket1Lines: FinancialCashFlowLine[] = [];
+  const bucket2Lines: FinancialCashFlowLine[] = [];
+  const bucket3Lines: FinancialCashFlowLine[] = [];
+
+  const seenFiKeys = new Set<string>();
+  const unpaidMiroInfoByRowId = new Map<
+    string,
+    {
+      unpaidOrigSum: number;
+      unpaidBrlSum: number;
+      earliestNetdtIso: string;
+      miroDocs: string[];
+      fiDocs: string[];
+      isOverdue: boolean;
+    }
+  >();
+
+  // --- PASS 1: BUCKET 1 — Posted SAP Invoices Pending Clearing (FI Open / MIRO Unpaid) ---
+  for (const item of activeItems) {
+    const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+    const procJson = findProcessJsonForRef(item.processos, procRef);
+    const supplierName =
+      (item.NOME_FORNECEDOR || procJson.NOME_FORNECEDOR || '').trim() ||
+      (item.FORNECEDOR ? `FORNECEDOR ${item.FORNECEDOR}` : 'FORNECEDOR NÃO IDENTIFICADO');
+    const supplierCode = (item.FORNECEDOR || '').trim();
+    const pepCode =
+      (
+        item.ELEMENTO_PEP ||
+        item.projectCode ||
+        item.ELEMENTO_PEP_INTERNO ||
+        item.DESCRICAO_ELEMENTO_PEP ||
+        ''
+      ).trim() || 'SEM ELEMENTO PEP';
+    const pepDisplayLabel = item.projectDisplayLabel || pepCode;
+    const rowCompDoc = cleanClearingDoc(item.FUP_DOCUMENTOS_COMPENSACAO);
+    const finItems = extractNormalizedFinItems(item);
+
+    if (finItems.length > 0) {
+      for (let idx = 0; idx < finItems.length; idx++) {
+        const fin = finItems[idx];
+        const isCleared =
+          Boolean(fin.augbl) ||
+          fin.statusRaw === 'PAGO' ||
+          (Boolean(rowCompDoc) &&
+            item.FUP_QTD_MIRO_VENCIDAS === 0 &&
+            item.FUP_QTD_MIRO_A_VENCER === 0 &&
+            item.FUP_STATUS_FINANCEIRO_ATIVAS.toUpperCase() === 'PAGO');
+        if (isCleared) continue;
+        if (fin.amount <= 0) continue;
+
+        const matchingFatura =
+          item.faturas.find((f) => stripLeadingZeros(f.MIRO_BELNR) === fin.miroDoc) ||
+          item.faturas[0];
+        const miroDoc =
+          fin.miroDoc ||
+          stripLeadingZeros(matchingFatura?.MIRO_BELNR || item.FUP_DOCUMENTOS_MIRO || '') ||
+          '-';
+        const fiDoc =
+          fin.fiDoc || stripLeadingZeros(item.FUP_DOCUMENTOS_FI || '') || '-';
+
+        const dedupKey = `${fiDoc}::${miroDoc}::${item.PEDIDO}::${fin.amount}`;
+        if (seenFiKeys.has(dedupKey)) continue;
+        seenFiKeys.add(dedupKey);
+
+        const lineId = `B1-FI-${item.PEDIDO}-${item.ITEM_PEDIDO}-${fiDoc !== '-' ? fiDoc : idx}`;
+        const ov = paymentOverrides[lineId];
+        const zterm = ov?.zterm ?? (fin.zterm || item.ZTERM || procJson.ZTERM || '');
+        const baseDateIso =
+          fin.zfbdtIso ||
+          cleanValidIsoDate(matchingFatura?.BLDAT) ||
+          cleanValidIsoDate(item.DATA_ULTIMA_MIRO) ||
+          cleanValidIsoDate(item.ETA) ||
+          cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
+          cleanValidIsoDate(item.DATA_PEDIDO) ||
+          todayIso;
+        const termDays =
+          ov?.termDays !== undefined
+            ? ov.termDays
+            : fin.zbd1tDays > 0
+              ? fin.zbd1tDays
+              : parseZtermDays(zterm, 30);
+        const computedDueIso =
+          fin.netdtIso || addDaysToIsoDate(baseDateIso, termDays) || todayIso;
+        const dueDateIso = cleanValidIsoDate(ov?.dueDate) || computedDueIso;
+        const paymentMonthKey = dueDateIso ? dueDateIso.slice(0, 7) : currentYm;
+        const paymentMonthLabel = formatPaymentMonthLabel(paymentMonthKey, lang);
+        const isOverdue =
+          fin.statusRaw === 'VENCIDA' ||
+          fin.statusRaw === 'VENCIDO' ||
+          Boolean(dueDateIso && dueDateIso < todayIso);
+
+        const fxRate = resolveFxRate(fin.currency, item);
+        const estimatedBrl = round2(fin.amount * fxRate);
+
+        bucket1Lines.push({
+          id: lineId,
+          bucket: 'FI_OPEN_MIRO',
+          bucketLabel: 'Fatura FI / MIRO Aberta',
+          supplierName,
+          supplierCode,
+          poNumber: item.PEDIDO,
+          itemNumber: item.ITEM_PEDIDO,
+          processRef: procRef || '-',
+          miroDoc,
+          fiDoc,
+          elementoPep: pepCode,
+          pepDisplayLabel,
+          materialCode: item.MATERIAL || '-',
+          materialDesc: item.DESCRICAO_MATERIAL || '-',
+          pendingQty: item.QUANTIDADE_PENDENTE,
+          unit: item.UNIDADE || 'UND',
+          currency: fin.currency,
+          originalAmount: round2(fin.amount),
+          merchandiseBrl: estimatedBrl,
+          customsLogisticsBrl: 0,
+          estimatedBrl,
+          fxRateUsed: fxRate,
+          baseDateIso,
+          zterm: zterm || (termDays > 0 ? `${termDays}d` : 'À Vista'),
+          termDays,
+          dueDateIso,
+          paymentMonthKey,
+          paymentMonthLabel,
+          pivotColKey: isOverdue ? 'OVERDUE' : paymentMonthKey,
+          isOverdue,
+          status: isOverdue ? 'VENCIDO' : 'A VENCER',
+          hasOverride: Boolean(ov),
+        });
+
+        const info = unpaidMiroInfoByRowId.get(item.id) || {
+          unpaidOrigSum: 0,
+          unpaidBrlSum: 0,
+          earliestNetdtIso: dueDateIso,
+          miroDocs: [],
+          fiDocs: [],
+          isOverdue: false,
+        };
+        info.unpaidOrigSum += fin.amount;
+        info.unpaidBrlSum += estimatedBrl;
+        if (dueDateIso && (!info.earliestNetdtIso || dueDateIso < info.earliestNetdtIso)) {
+          info.earliestNetdtIso = dueDateIso;
+        }
+        if (miroDoc && miroDoc !== '-' && !info.miroDocs.includes(miroDoc)) {
+          info.miroDocs.push(miroDoc);
+        }
+        if (fiDoc && fiDoc !== '-' && !info.fiDocs.includes(fiDoc)) {
+          info.fiDocs.push(fiDoc);
+        }
+        if (isOverdue) info.isOverdue = true;
+        unpaidMiroInfoByRowId.set(item.id, info);
+      }
+    } else if (
+      (item.faturas.length > 0 ||
+        item.FUP_QTD_MIRO_VENCIDAS > 0 ||
+        item.FUP_QTD_MIRO_A_VENCER > 0) &&
+      !rowCompDoc
+    ) {
+      // Fallback when FATURAS_JSON or MIRO counters indicate open invoice without FINANCEIRO_JSON lines
+      const fatList =
+        item.faturas.length > 0
+          ? item.faturas
+          : [
+              {
+                MIRO_BELNR: stripLeadingZeros(item.FUP_DOCUMENTOS_MIRO) || 'MIRO-PEND',
+                RMWWR: item.VALOR_LIQUIDO,
+                WAERS: item.MOEDA || 'USD',
+                BLDAT: item.DATA_ULTIMA_MIRO || item.DATA_PEDIDO,
+                BUDAT: item.DATA_ULTIMA_MIRO || item.DATA_PEDIDO,
+              },
+            ];
+
+      for (let idx = 0; idx < fatList.length; idx++) {
+        const fat = fatList[idx];
+        if ((fat.STATUS || '').trim().toUpperCase() === 'PAGO') continue;
+        const amount = parseNumber(fat.RMWWR);
+        if (amount <= 0) continue;
+
+        const miroDoc = stripLeadingZeros(fat.MIRO_BELNR || item.FUP_DOCUMENTOS_MIRO || '') || '-';
+        const fiDoc = stripLeadingZeros(item.FUP_DOCUMENTOS_FI || '') || '-';
+        const dedupKey = `FAT::${miroDoc}::${item.PEDIDO}::${amount}`;
+        if (seenFiKeys.has(dedupKey)) continue;
+        seenFiKeys.add(dedupKey);
+
+        const lineId = `B1-FAT-${item.PEDIDO}-${item.ITEM_PEDIDO}-${miroDoc !== '-' ? miroDoc : idx}`;
+        const ov = paymentOverrides[lineId];
+        const zterm = ov?.zterm ?? (item.ZTERM || procJson.ZTERM || '');
+        const termDays =
+          ov?.termDays !== undefined ? ov.termDays : parseZtermDays(zterm, 30);
+        const baseDateIso =
+          cleanValidIsoDate(fat.BLDAT) ||
+          cleanValidIsoDate(fat.BUDAT) ||
+          cleanValidIsoDate(item.DATA_ULTIMA_MIRO) ||
+          cleanValidIsoDate(item.ETA) ||
+          cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
+          todayIso;
+        const computedDueIso = addDaysToIsoDate(baseDateIso, termDays) || todayIso;
+        const dueDateIso = cleanValidIsoDate(ov?.dueDate) || computedDueIso;
+        const paymentMonthKey = dueDateIso ? dueDateIso.slice(0, 7) : currentYm;
+        const paymentMonthLabel = formatPaymentMonthLabel(paymentMonthKey, lang);
+        const isOverdue =
+          item.FUP_QTD_MIRO_VENCIDAS > 0 || Boolean(dueDateIso && dueDateIso < todayIso);
+
+        const currency = (fat.WAERS || item.MOEDA || 'USD').trim().toUpperCase();
+        const fxRate = resolveFxRate(currency, item);
+        const estimatedBrl = round2(amount * fxRate);
+
+        bucket1Lines.push({
+          id: lineId,
+          bucket: 'FI_OPEN_MIRO',
+          bucketLabel: 'Fatura FI / MIRO Aberta',
+          supplierName,
+          supplierCode,
+          poNumber: item.PEDIDO,
+          itemNumber: item.ITEM_PEDIDO,
+          processRef: procRef || '-',
+          miroDoc,
+          fiDoc,
+          elementoPep: pepCode,
+          pepDisplayLabel,
+          materialCode: item.MATERIAL || '-',
+          materialDesc: item.DESCRICAO_MATERIAL || '-',
+          pendingQty: item.QUANTIDADE_PENDENTE,
+          unit: item.UNIDADE || 'UND',
+          currency,
+          originalAmount: round2(amount),
+          merchandiseBrl: estimatedBrl,
+          customsLogisticsBrl: 0,
+          estimatedBrl,
+          fxRateUsed: fxRate,
+          baseDateIso,
+          zterm: zterm || `${termDays}d`,
+          termDays,
+          dueDateIso,
+          paymentMonthKey,
+          paymentMonthLabel,
+          pivotColKey: isOverdue ? 'OVERDUE' : paymentMonthKey,
+          isOverdue,
+          status: isOverdue ? 'VENCIDO' : 'A VENCER',
+          hasOverride: Boolean(ov),
+        });
+
+        const info = unpaidMiroInfoByRowId.get(item.id) || {
+          unpaidOrigSum: 0,
+          unpaidBrlSum: 0,
+          earliestNetdtIso: dueDateIso,
+          miroDocs: [],
+          fiDocs: [],
+          isOverdue: false,
+        };
+        info.unpaidOrigSum += amount;
+        info.unpaidBrlSum += estimatedBrl;
+        if (miroDoc && miroDoc !== '-' && !info.miroDocs.includes(miroDoc)) {
+          info.miroDocs.push(miroDoc);
+        }
+        if (isOverdue) info.isOverdue = true;
+        unpaidMiroInfoByRowId.set(item.id, info);
+      }
+    }
+  }
+
+  // Pre-calculate process-level merchandise total for proportional customs/logistics allocation
+  const processTotalMerchBrlMap = new Map<string, number>();
+  for (const item of activeItems) {
+    const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+    if (!procRef) continue;
+    const fxRate = resolveFxRate(item.MOEDA, item);
+    const itemMerchBrl =
+      !useCustomFx && item.FUP_VALOR_MERCADORIA > 0
+        ? item.FUP_VALOR_MERCADORIA
+        : item.VALOR_LIQUIDO * fxRate;
+    processTotalMerchBrlMap.set(
+      procRef,
+      (processTotalMerchBrlMap.get(procRef) || 0) + Math.max(0, itemMerchBrl)
+    );
+  }
+
+  // --- PASS 2: BUCKET 2 (Shipped / In-Transit Processes Pending Payment) & BUCKET 3 (Open POs Not Yet Shipped) ---
+  for (const item of activeItems) {
+    const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+    const procJson = findProcessJsonForRef(item.processos, procRef);
+    const supplierName =
+      (item.NOME_FORNECEDOR || procJson.NOME_FORNECEDOR || '').trim() ||
+      (item.FORNECEDOR ? `FORNECEDOR ${item.FORNECEDOR}` : 'FORNECEDOR NÃO IDENTIFICADO');
+    const supplierCode = (item.FORNECEDOR || '').trim();
+    const pepCode =
+      (
+        item.ELEMENTO_PEP ||
+        item.projectCode ||
+        item.ELEMENTO_PEP_INTERNO ||
+        item.DESCRICAO_ELEMENTO_PEP ||
+        ''
+      ).trim() || 'SEM ELEMENTO PEP';
+    const pepDisplayLabel = item.projectDisplayLabel || pepCode;
+    const rowCompDoc = cleanClearingDoc(item.FUP_DOCUMENTOS_COMPENSACAO);
+    const finItems = extractNormalizedFinItems(item);
+    const allFinCleared =
+      finItems.length > 0 &&
+      finItems.every((f) => Boolean(f.augbl) || f.statusRaw === 'PAGO');
+    const unpaidMiroInfo = unpaidMiroInfoByRowId.get(item.id);
+
+    if (procRef) {
+      // Bucket 2 — Shipped / In-Transit Processes Pending Payment (EMBARCADO / EM PROCESSO)
+      const isFullyCompensated =
+        (Boolean(rowCompDoc) || allFinCleared) &&
+        !unpaidMiroInfo &&
+        item.QUANTIDADE_PENDENTE <= 0 &&
+        item.FUP_QTD_MIRO_VENCIDAS === 0 &&
+        item.FUP_QTD_MIRO_A_VENCER === 0;
+
+      if (isFullyCompensated) {
+        continue;
+      }
+
+      const lineId = `B2-SHIP-${procRef}-${item.PEDIDO}-${item.ITEM_PEDIDO}`;
+      const ov = paymentOverrides[lineId];
+      const currency = (item.MOEDA || 'USD').trim().toUpperCase();
+      const fxRate = resolveFxRate(currency, item);
+
+      // Compute item's share of process customs & logistics outflow (Impostos + Armazenagem + AFRMM + Capatazia)
+      const itemTaxesBrl =
+        item.FUP_TOTAL_II_ITEM +
+        item.FUP_TOTAL_IPI_ITEM +
+        item.FUP_TOTAL_PIS_ITEM +
+        item.FUP_TOTAL_COFINS_ITEM +
+        item.FUP_TOTAL_ICMS_ITEM +
+        item.FUP_TOTAL_SISCOMEX_ITEM;
+
+      const procObj = processByRef.get(procRef);
+      const procArmazenagem = Math.max(
+        item.FUP_ARMAZENAGEM_PROCESSO,
+        parseNumber(procJson.ARMAZENAGEM),
+        procObj?.armazenagem || 0
+      );
+      const procAfrmm = Math.max(
+        item.FUP_AFRMM_PROCESSO,
+        parseNumber(procJson.AFRMM),
+        procObj?.afrmm || 0
+      );
+      const procCapatazia = Math.max(
+        item.FUP_CAPATAZIA_PROCESSO,
+        parseNumber(procJson.CAPATAZIA)
+      );
+      const procLogisticsShared = procArmazenagem + procAfrmm + procCapatazia;
+
+      const itemFullMerchBrl =
+        !useCustomFx && item.FUP_VALOR_MERCADORIA > 0
+          ? item.FUP_VALOR_MERCADORIA
+          : item.VALOR_LIQUIDO * fxRate;
+      const totalProcMerchBrl = processTotalMerchBrlMap.get(procRef) || itemFullMerchBrl;
+      const shareRatio =
+        totalProcMerchBrl > 0 ? itemFullMerchBrl / totalProcMerchBrl : 1;
+
+      const customsLogisticsBrl = round2(
+        itemTaxesBrl + procLogisticsShared * shareRatio
+      );
+
+      // Determine unbilled merchandise balance vs posted MIRO balance so total cash flow never double-counts Bucket 1
+      const pendingRatio =
+        item.QUANTIDADE_PEDIDA > 0 && item.QUANTIDADE_PENDENTE > 0
+          ? Math.min(1, item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA)
+          : 1;
+      const shippedOrigFull =
+        item.VALOR_LIQUIDO > 0
+          ? item.VALOR_LIQUIDO * pendingRatio
+          : item.FUP_VALOR_MERCADORIA > 0 && fxRate > 0
+            ? (item.FUP_VALOR_MERCADORIA * pendingRatio) / fxRate
+            : 0;
+
+      const alreadyInBucket1Orig = unpaidMiroInfo ? unpaidMiroInfo.unpaidOrigSum : 0;
+      const unbilledMerchOrig = round2(
+        Math.max(0, shippedOrigFull - alreadyInBucket1Orig)
+      );
+      const unbilledMerchBrl =
+        unbilledMerchOrig > 0
+          ? !useCustomFx &&
+            alreadyInBucket1Orig === 0 &&
+            item.FUP_VALOR_MERCADORIA > 0
+            ? round2(item.FUP_VALOR_MERCADORIA * pendingRatio)
+            : round2(unbilledMerchOrig * fxRate)
+          : 0;
+
+      // Expected Payment Month: Use NETDT if MIRO exists; otherwise derive from ETA / DATA_DESEMBARACO / DATA_ENTREGA_PREVISTA + parsed days from ZTERM
+      const rawZterm = ov?.zterm ?? (item.ZTERM || procJson.ZTERM || '');
+      const hasMiroNetdt = Boolean(unpaidMiroInfo?.earliestNetdtIso);
+      const defaultShippedTermDays = hasMiroNetdt ? 0 : rawZterm ? parseZtermDays(rawZterm, 0) : 0;
+      const termDays =
+        ov?.termDays !== undefined ? ov.termDays : defaultShippedTermDays;
+
+      const baseDateIso =
+        unpaidMiroInfo?.earliestNetdtIso ||
+        cleanValidIsoDate(item.DATA_DESEMBARACO) ||
+        cleanValidIsoDate(item.ETA) ||
+        cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
+        cleanValidIsoDate(item.ETD) ||
+        todayIso;
+
+      const computedDueIso =
+        unpaidMiroInfo?.earliestNetdtIso && ov?.termDays === undefined
+          ? unpaidMiroInfo.earliestNetdtIso
+          : addDaysToIsoDate(baseDateIso, termDays) || todayIso;
+
+      const dueDateIso = cleanValidIsoDate(ov?.dueDate) || computedDueIso;
+      const paymentMonthKey = dueDateIso ? dueDateIso.slice(0, 7) : currentYm;
+      const paymentMonthLabel = formatPaymentMonthLabel(paymentMonthKey, lang);
+      const isOverdue = Boolean(dueDateIso && dueDateIso < todayIso);
+
+      const estimatedBrl = round2(unbilledMerchBrl + customsLogisticsBrl);
+      const displayOriginalAmount =
+        unbilledMerchOrig > 0 ? unbilledMerchOrig : round2(shippedOrigFull);
+
+      if (estimatedBrl <= 0 && alreadyInBucket1Orig <= 0) {
+        continue;
+      }
+
+      bucket2Lines.push({
+        id: lineId,
+        bucket: 'SHIPPED_IN_PROCESS',
+        bucketLabel: 'Embarcado / Em Processo (MFX)',
+        supplierName,
+        supplierCode,
+        poNumber: item.PEDIDO,
+        itemNumber: item.ITEM_PEDIDO,
+        processRef: procRef,
+        miroDoc:
+          unpaidMiroInfo?.miroDocs.join(', ') ||
+          stripLeadingZeros(item.FUP_DOCUMENTOS_MIRO) ||
+          '-',
+        fiDoc:
+          unpaidMiroInfo?.fiDocs.join(', ') ||
+          stripLeadingZeros(item.FUP_DOCUMENTOS_FI) ||
+          '-',
+        elementoPep: pepCode,
+        pepDisplayLabel,
+        materialCode: item.MATERIAL || '-',
+        materialDesc: item.DESCRICAO_MATERIAL || '-',
+        pendingQty:
+          item.QUANTIDADE_PENDENTE > 0
+            ? item.QUANTIDADE_PENDENTE
+            : item.FUP_QUANTIDADE_DI || item.QUANTIDADE_PEDIDA,
+        unit: item.UNIDADE || 'UND',
+        currency: unbilledMerchOrig > 0 ? currency : 'BRL',
+        originalAmount:
+          unbilledMerchOrig > 0 ? displayOriginalAmount : customsLogisticsBrl,
+        merchandiseBrl: unbilledMerchBrl,
+        customsLogisticsBrl,
+        estimatedBrl,
+        fxRateUsed: fxRate,
+        baseDateIso,
+        zterm:
+          rawZterm ||
+          (hasMiroNetdt
+            ? 'NETDT MIRO'
+            : termDays > 0
+              ? `+${termDays}d ETA`
+              : 'No Desembaraço/ETA'),
+        termDays,
+        dueDateIso,
+        paymentMonthKey,
+        paymentMonthLabel,
+        pivotColKey: isOverdue ? 'OVERDUE' : paymentMonthKey,
+        isOverdue,
+        status: 'EMBARCADO',
+        hasOverride: Boolean(ov),
+      });
+    } else {
+      // Bucket 3 — Open POs Not Yet Shipped (POs ABERTOS - PREVISÃO FUTURA)
+      const statusMigo = (item.STATUS_MIGO || '').trim().toUpperCase();
+      if (
+        item.QUANTIDADE_PENDENTE <= 0 ||
+        statusMigo === 'RECEBIDO' ||
+        statusMigo === 'RECEBIDO ACIMA DO PEDIDO'
+      ) {
+        continue;
+      }
+
+      const lineId = `B3-PO-${item.PEDIDO}-${item.ITEM_PEDIDO}`;
+      const ov = paymentOverrides[lineId];
+      const currency = (item.MOEDA || 'USD').trim().toUpperCase();
+      const fxRate = resolveFxRate(currency, item);
+
+      const unitPrice =
+        item.PRECO_UNITARIO > 0
+          ? item.PRECO_UNITARIO
+          : item.QUANTIDADE_PEDIDA > 0
+            ? item.VALOR_LIQUIDO / item.QUANTIDADE_PEDIDA
+            : 0;
+      const openOrderOrig = round2(item.QUANTIDADE_PENDENTE * unitPrice);
+      const alreadyInBucket1Orig = unpaidMiroInfo ? unpaidMiroInfo.unpaidOrigSum : 0;
+      const netOpenOrig = round2(Math.max(0, openOrderOrig - alreadyInBucket1Orig));
+      if (netOpenOrig <= 0) continue;
+
+      const estimatedBrl = round2(netOpenOrig * fxRate);
+      const rawZterm = ov?.zterm ?? (item.ZTERM || '');
+      const termDays =
+        ov?.termDays !== undefined
+          ? ov.termDays
+          : parseZtermDays(rawZterm, defaultOpenPoTermDays);
+      const baseDateIso =
+        cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
+        cleanValidIsoDate(item.DATA_PROGRAMACAO_FORNECIMENTO) ||
+        cleanValidIsoDate(item.DATA_PEDIDO) ||
+        todayIso;
+      const computedDueIso = addDaysToIsoDate(baseDateIso, termDays) || todayIso;
+      const dueDateIso = cleanValidIsoDate(ov?.dueDate) || computedDueIso;
+      const paymentMonthKey = dueDateIso ? dueDateIso.slice(0, 7) : currentYm;
+      const paymentMonthLabel = formatPaymentMonthLabel(paymentMonthKey, lang);
+      const isOverdue = Boolean(dueDateIso && dueDateIso < todayIso);
+
+      bucket3Lines.push({
+        id: lineId,
+        bucket: 'OPEN_PO_FORECAST',
+        bucketLabel: 'PO Aberto — Previsão Futura',
+        supplierName,
+        supplierCode,
+        poNumber: item.PEDIDO,
+        itemNumber: item.ITEM_PEDIDO,
+        processRef: '-',
+        miroDoc: '-',
+        fiDoc: '-',
+        elementoPep: pepCode,
+        pepDisplayLabel,
+        materialCode: item.MATERIAL || '-',
+        materialDesc: item.DESCRICAO_MATERIAL || '-',
+        pendingQty: item.QUANTIDADE_PENDENTE,
+        unit: item.UNIDADE || 'UND',
+        currency,
+        originalAmount: netOpenOrig,
+        merchandiseBrl: estimatedBrl,
+        customsLogisticsBrl: 0,
+        estimatedBrl,
+        fxRateUsed: fxRate,
+        baseDateIso,
+        zterm:
+          rawZterm ||
+          (termDays === 0 ? '0d Advance' : `Z${String(termDays).padStart(3, '0')} (+${termDays}d)`),
+        termDays,
+        dueDateIso,
+        paymentMonthKey,
+        paymentMonthLabel,
+        pivotColKey: isOverdue ? 'OVERDUE' : paymentMonthKey,
+        isOverdue,
+        status: 'PO ABERTO',
+        hasOverride: Boolean(ov),
+      });
+    }
+  }
+
+  const allLedgerLines: FinancialCashFlowLine[] = [
+    ...bucket1Lines,
+    ...bucket2Lines,
+    ...bucket3Lines,
+  ].sort((a, b) => {
+    if (a.isOverdue !== b.isOverdue) return a.isOverdue ? -1 : 1;
+    const cmpDate = (a.dueDateIso || '').localeCompare(b.dueDateIso || '');
+    if (cmpDate !== 0) return cmpDate;
+    return a.supplierName.localeCompare(b.supplierName);
+  });
+
+  // --- BUILD DYNAMIC PIVOT MONTH COLUMNS ---
+  // Collect all distinct future/current paymentMonthKey values (for non-overdue lines)
+  const distinctFutureMonths = Array.from(
+    new Set(
+      allLedgerLines
+        .filter((l) => !l.isOverdue && l.paymentMonthKey)
+        .map((l) => l.paymentMonthKey)
+    )
+  ).sort();
+
+  // Ensure at least 5 upcoming chronological months starting from the earliest active month or currentYm
+  const seedMonth = distinctFutureMonths[0] || currentYm;
+  const parseYm = (ym: string): { y: number; m: number } => {
+    const match = ym.match(/^(\d{4})-(\d{2})/);
+    if (!match) return { y: 2026, m: 12 };
+    return { y: Number(match[1]), m: Number(match[2]) };
+  };
+  const stepMonth = (ym: string, offset: number): string => {
+    const { y, m } = parseYm(ym);
+    const total = y * 12 + (m - 1) + offset;
+    const ny = Math.floor(total / 12);
+    const nm = (total % 12) + 1;
+    return `${ny}-${String(nm).padStart(2, '0')}`;
+  };
+
+  const monthSet = new Set<string>(distinctFutureMonths);
+  for (let i = 0; i < 6; i++) {
+    monthSet.add(stepMonth(seedMonth, i));
+  }
+  const sortedMonths = Array.from(monthSet).sort();
+
+  const MAX_INDIVIDUAL_MONTH_COLS = 5;
+  const primaryMonths = sortedMonths.slice(0, MAX_INDIVIDUAL_MONTH_COLS);
+  const overflowStartMonth =
+    sortedMonths.length > MAX_INDIVIDUAL_MONTH_COLS
+      ? sortedMonths[MAX_INDIVIDUAL_MONTH_COLS]
+      : stepMonth(primaryMonths[primaryMonths.length - 1] || seedMonth, 1);
+  const overflowColKey = `${overflowStartMonth}+`;
+  const overflowColLabel = `${formatPaymentMonthLabel(overflowStartMonth, lang)}+`;
+
+  const pivotColumns: PivotMonthColumn[] = [
+    {
+      key: 'OVERDUE',
+      label:
+        lang === 'en'
+          ? 'Overdue (Vencido)'
+          : lang === 'it'
+            ? 'Scaduto (Vencido)'
+            : 'Vencido (Overdue)',
+      isOverdue: true,
+    },
+    ...primaryMonths.map((ym) => ({
+      key: ym,
+      label: formatPaymentMonthLabel(ym, lang),
+    })),
+    {
+      key: overflowColKey,
+      label: overflowColLabel,
+    },
+  ];
+
+  const primaryMonthSet = new Set(primaryMonths);
+
+  // Assign each line's exact pivotColKey
+  for (const line of allLedgerLines) {
+    if (line.isOverdue) {
+      line.pivotColKey = 'OVERDUE';
+    } else if (primaryMonthSet.has(line.paymentMonthKey)) {
+      line.pivotColKey = line.paymentMonthKey;
+    } else {
+      line.pivotColKey = overflowColKey;
+    }
+  }
+
+  // --- BUILD STACKED MONTHLY BAR CHART DATA ---
+  const monthlyChart: MonthlyCashFlowChartPoint[] = pivotColumns.map((col) => {
+    const colLines = allLedgerLines.filter((l) => l.pivotColKey === col.key);
+    const fiMiroBrl = round2(
+      colLines
+        .filter((l) => l.bucket === 'FI_OPEN_MIRO')
+        .reduce((s, l) => s + l.estimatedBrl, 0)
+    );
+    const shippedMfxBrl = round2(
+      colLines
+        .filter((l) => l.bucket === 'SHIPPED_IN_PROCESS')
+        .reduce((s, l) => s + l.estimatedBrl, 0)
+    );
+    const openPoBrl = round2(
+      colLines
+        .filter((l) => l.bucket === 'OPEN_PO_FORECAST')
+        .reduce((s, l) => s + l.estimatedBrl, 0)
+    );
+    return {
+      colKey: col.key,
+      label: col.label,
+      isOverdue: Boolean(col.isOverdue),
+      fiMiroBrl,
+      shippedMfxBrl,
+      openPoBrl,
+      totalBrl: round2(fiMiroBrl + shippedMfxBrl + openPoBrl),
+    };
+  });
+
+  // --- BUILD SUPPLIER × MONTH PIVOT ROWS ---
+  const supplierPivotMap = new Map<string, SupplierMonthlyPivotRow>();
+  const pivotTotalsBrl: Record<string, number> = {};
+  const pivotTotalsByCurrency: Record<string, Record<string, number>> = {};
+  const grandTotalByCurrency: Record<string, number> = {};
+
+  for (const col of pivotColumns) {
+    pivotTotalsBrl[col.key] = 0;
+    pivotTotalsByCurrency[col.key] = {};
+  }
+
+  for (const line of allLedgerLines) {
+    if (line.estimatedBrl <= 0) continue;
+    const sKey = line.supplierName;
+    let row = supplierPivotMap.get(sKey);
+    if (!row) {
+      row = {
+        supplierName: line.supplierName,
+        supplierCode: line.supplierCode,
+        overdueBrl: 0,
+        monthCellsBrl: {},
+        overdueByCurrency: {},
+        monthCellsByCurrency: {},
+        totalPendingBrl: 0,
+        totalByCurrency: {},
+        lines: [],
+      };
+      supplierPivotMap.set(sKey, row);
+    }
+    if (!row.supplierCode && line.supplierCode) {
+      row.supplierCode = line.supplierCode;
+    }
+    row.lines.push(line);
+
+    const colKey = line.pivotColKey;
+    row.monthCellsBrl[colKey] = round2((row.monthCellsBrl[colKey] || 0) + line.estimatedBrl);
+    if (line.isOverdue) {
+      row.overdueBrl = round2(row.overdueBrl + line.estimatedBrl);
+      row.overdueByCurrency[line.currency] = round2(
+        (row.overdueByCurrency[line.currency] || 0) + line.originalAmount
+      );
+    }
+
+    if (!row.monthCellsByCurrency[colKey]) {
+      row.monthCellsByCurrency[colKey] = {};
+    }
+    row.monthCellsByCurrency[colKey][line.currency] = round2(
+      (row.monthCellsByCurrency[colKey][line.currency] || 0) + line.originalAmount
+    );
+    if (line.bucket === 'SHIPPED_IN_PROCESS' && line.customsLogisticsBrl > 0 && line.currency !== 'BRL') {
+      row.monthCellsByCurrency[colKey]['BRL'] = round2(
+        (row.monthCellsByCurrency[colKey]['BRL'] || 0) + line.customsLogisticsBrl
+      );
+    }
+
+    row.totalPendingBrl = round2(row.totalPendingBrl + line.estimatedBrl);
+    row.totalByCurrency[line.currency] = round2(
+      (row.totalByCurrency[line.currency] || 0) + line.originalAmount
+    );
+    if (line.bucket === 'SHIPPED_IN_PROCESS' && line.customsLogisticsBrl > 0 && line.currency !== 'BRL') {
+      row.totalByCurrency['BRL'] = round2(
+        (row.totalByCurrency['BRL'] || 0) + line.customsLogisticsBrl
+      );
+    }
+
+    pivotTotalsBrl[colKey] = round2((pivotTotalsBrl[colKey] || 0) + line.estimatedBrl);
+    if (!pivotTotalsByCurrency[colKey]) {
+      pivotTotalsByCurrency[colKey] = {};
+    }
+    pivotTotalsByCurrency[colKey][line.currency] = round2(
+      (pivotTotalsByCurrency[colKey][line.currency] || 0) + line.originalAmount
+    );
+    if (line.bucket === 'SHIPPED_IN_PROCESS' && line.customsLogisticsBrl > 0 && line.currency !== 'BRL') {
+      pivotTotalsByCurrency[colKey]['BRL'] = round2(
+        (pivotTotalsByCurrency[colKey]['BRL'] || 0) + line.customsLogisticsBrl
+      );
+    }
+
+    grandTotalByCurrency[line.currency] = round2(
+      (grandTotalByCurrency[line.currency] || 0) + line.originalAmount
+    );
+    if (line.bucket === 'SHIPPED_IN_PROCESS' && line.customsLogisticsBrl > 0 && line.currency !== 'BRL') {
+      grandTotalByCurrency['BRL'] = round2(
+        (grandTotalByCurrency['BRL'] || 0) + line.customsLogisticsBrl
+      );
+    }
+  }
+
+  const pivotRows = Array.from(supplierPivotMap.values()).sort(
+    (a, b) => b.totalPendingBrl - a.totalPendingBrl
+  );
+
+  // --- BUILD SUPPLIER PENDING SUMMARY ROWS (VIEW 2) ---
+  const supplierSummaryMap = new Map<string, SupplierPendingSummaryRow>();
+  for (const line of allLedgerLines) {
+    const sKey = line.supplierName;
+    let sumRow = supplierSummaryMap.get(sKey);
+    if (!sumRow) {
+      sumRow = {
+        supplierName: line.supplierName,
+        supplierCode: line.supplierCode,
+        openPoBrl: 0,
+        openPoByCurrency: {},
+        shippedPendingBrl: 0,
+        shippedByCurrency: {},
+        shippedCustomsLogisticsBrl: 0,
+        postedUnpaidMiroBrl: 0,
+        postedMiroByCurrency: {},
+        totalNetPendingBrl: 0,
+        nextDueDateIso: '',
+        nextPaymentMonthLabel: '-',
+        overdueBrl: 0,
+        lines: [],
+      };
+      supplierSummaryMap.set(sKey, sumRow);
+    }
+    if (!sumRow.supplierCode && line.supplierCode) {
+      sumRow.supplierCode = line.supplierCode;
+    }
+    sumRow.lines.push(line);
+
+    if (line.bucket === 'OPEN_PO_FORECAST') {
+      sumRow.openPoBrl = round2(sumRow.openPoBrl + line.estimatedBrl);
+      sumRow.openPoByCurrency[line.currency] = round2(
+        (sumRow.openPoByCurrency[line.currency] || 0) + line.originalAmount
+      );
+    } else if (line.bucket === 'SHIPPED_IN_PROCESS') {
+      sumRow.shippedPendingBrl = round2(sumRow.shippedPendingBrl + line.estimatedBrl);
+      sumRow.shippedCustomsLogisticsBrl = round2(
+        sumRow.shippedCustomsLogisticsBrl + line.customsLogisticsBrl
+      );
+      if (line.merchandiseBrl > 0) {
+        sumRow.shippedByCurrency[line.currency] = round2(
+          (sumRow.shippedByCurrency[line.currency] || 0) + line.originalAmount
+        );
+      }
+      if (line.customsLogisticsBrl > 0) {
+        sumRow.shippedByCurrency['BRL'] = round2(
+          (sumRow.shippedByCurrency['BRL'] || 0) + line.customsLogisticsBrl
+        );
+      }
+    } else if (line.bucket === 'FI_OPEN_MIRO') {
+      sumRow.postedUnpaidMiroBrl = round2(sumRow.postedUnpaidMiroBrl + line.estimatedBrl);
+      sumRow.postedMiroByCurrency[line.currency] = round2(
+        (sumRow.postedMiroByCurrency[line.currency] || 0) + line.originalAmount
+      );
+    }
+
+    sumRow.totalNetPendingBrl = round2(sumRow.totalNetPendingBrl + line.estimatedBrl);
+    if (line.isOverdue) {
+      sumRow.overdueBrl = round2(sumRow.overdueBrl + line.estimatedBrl);
+    }
+    if (
+      line.dueDateIso &&
+      (!sumRow.nextDueDateIso || line.dueDateIso < sumRow.nextDueDateIso)
+    ) {
+      sumRow.nextDueDateIso = line.dueDateIso;
+      sumRow.nextPaymentMonthLabel = line.paymentMonthLabel;
+    }
+  }
+
+  const supplierSummaries = Array.from(supplierSummaryMap.values()).sort(
+    (a, b) => b.totalNetPendingBrl - a.totalNetPendingBrl
+  );
+
+  const totalFiMiroPendingBrl = round2(
+    bucket1Lines.reduce((s, l) => s + l.estimatedBrl, 0)
+  );
+  const totalShippedPendingBrl = round2(
+    bucket2Lines.reduce((s, l) => s + l.estimatedBrl, 0)
+  );
+  const totalOpenPoForecastBrl = round2(
+    bucket3Lines.reduce((s, l) => s + l.estimatedBrl, 0)
+  );
+  const totalOverdueBrl = round2(
+    allLedgerLines.filter((l) => l.isOverdue).reduce((s, l) => s + l.estimatedBrl, 0)
+  );
+  const totalPendingAllBrl = round2(
+    totalFiMiroPendingBrl + totalShippedPendingBrl + totalOpenPoForecastBrl
+  );
+
+  return {
+    ledger: allLedgerLines,
+    bucket1Lines,
+    bucket2Lines,
+    bucket3Lines,
+    pivotColumns,
+    monthlyChart,
+    pivotRows,
+    pivotTotalsBrl,
+    pivotTotalsByCurrency,
+    grandTotalPendingBrl: totalPendingAllBrl,
+    grandTotalByCurrency,
+    supplierSummaries,
+    kpis: {
+      totalFiMiroPendingBrl,
+      totalShippedPendingBrl,
+      totalOpenPoForecastBrl,
+      totalOverdueBrl,
+      totalPendingAllBrl,
+      supplierCount: supplierSummaries.length,
+    },
+  };
+}
+
 

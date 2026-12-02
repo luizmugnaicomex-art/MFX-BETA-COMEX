@@ -4,6 +4,7 @@ import autoTable from 'jspdf-autotable';
 import type {
   CashFlowEntry,
   DrawbackAnalyticsResult,
+  FinancialCashFlowReportResult,
   FupItemRow,
   MaterialProcurementItem,
   NumerarioAnalysisResult,
@@ -744,3 +745,153 @@ export function exportDrawbackBrokerPackage(
   XLSX.utils.book_append_sheet(wb, wsAcs, 'Resumo Atos Concessorios');
   XLSX.writeFile(wb, 'MFX_Pacote_Drawback_Despachante.xlsx');
 }
+
+export function buildFinancialDepartmentWorkbookSheets(
+  report: FinancialCashFlowReportResult,
+  processes: ShipmentProcessRow[]
+): {
+  resumoMensalRows: Array<Record<string, string | number>>;
+  posAbertosEmbarcadosRows: Array<Record<string, string | number>>;
+  custosEmbarquesRows: Array<Record<string, string | number>>;
+} {
+  // Tab 1: Resumo_Mensal_Fornecedor (Supplier × Month Pivot Matrix with totals per month and per supplier)
+  const resumoMensalRows: Array<Record<string, string | number>> = report.pivotRows.map((row) => {
+    const rec: Record<string, string | number> = {
+      'Fornecedor (NOME_FORNECEDOR)': row.supplierName,
+      'Cód. SAP (LIFNR)': row.supplierCode || '-',
+    };
+    for (const col of report.pivotColumns) {
+      rec[`${col.label} (BRL)`] = Math.round((row.monthCellsBrl[col.key] || 0) * 100) / 100;
+    }
+    rec['Total Pendente (BRL)'] = Math.round(row.totalPendingBrl * 100) / 100;
+    rec['Moedas Originais'] = Object.entries(row.totalByCurrency)
+      .map(([curr, val]) => `${curr} ${val.toFixed(2)}`)
+      .join(' | ');
+    return rec;
+  });
+
+  // Append Grand Total row to Tab 1
+  const totalRow: Record<string, string | number> = {
+    'Fornecedor (NOME_FORNECEDOR)': 'TOTAL MENSAL (BRL)',
+    'Cód. SAP (LIFNR)': `${report.pivotRows.length} fornecedores`,
+  };
+  for (const col of report.pivotColumns) {
+    totalRow[`${col.label} (BRL)`] =
+      Math.round((report.pivotTotalsBrl[col.key] || 0) * 100) / 100;
+  }
+  totalRow['Total Pendente (BRL)'] = Math.round(report.grandTotalPendingBrl * 100) / 100;
+  totalRow['Moedas Originais'] = Object.entries(report.grandTotalByCurrency)
+    .map(([curr, val]) => `${curr} ${val.toFixed(2)}`)
+    .join(' | ');
+  resumoMensalRows.push(totalRow);
+
+  // Tab 2: POs_Abertos_e_Embarcados (Detailed line-by-line schedule)
+  const posAbertosEmbarcadosRows: Array<Record<string, string | number>> = report.ledger.map(
+    (line) => ({
+      'Tipo':
+        line.bucket === 'FI_OPEN_MIRO'
+          ? 'Fatura FI'
+          : line.bucket === 'SHIPPED_IN_PROCESS'
+            ? 'Embarcado MFX'
+            : 'PO Aberto',
+      'Fornecedor (NOME_FORNECEDOR)': line.supplierName,
+      'Cód. Fornecedor (LIFNR)': line.supplierCode || '-',
+      'PO': line.poNumber,
+      'Item': line.itemNumber,
+      'Ref MFX': line.processRef,
+      'Doc. MIRO / FI':
+        line.miroDoc !== '-' || line.fiDoc !== '-'
+          ? `MIRO ${line.miroDoc} / FI ${line.fiDoc}`
+          : '-',
+      'Elemento PEP': line.elementoPep || 'SEM ELEMENTO PEP',
+      'Projeto (PEP)': line.pepDisplayLabel || line.elementoPep || 'SEM ELEMENTO PEP',
+      'Material': `${line.materialCode} — ${line.materialDesc}`,
+      'Qtd. Pendente': line.pendingQty,
+      'UM': line.unit,
+      'Moeda': line.currency,
+      'Valor Original': Math.round(line.originalAmount * 100) / 100,
+      'Impostos & Logística (BRL)': Math.round(line.customsLogisticsBrl * 100) / 100,
+      'Valor BRL Estimado': Math.round(line.estimatedBrl * 100) / 100,
+      'Taxa Ptax Aplicada': line.fxRateUsed,
+      'Cond. Pagto (ZTERM)': line.zterm || '-',
+      'Data Prevista / Vencimento': formatDateBr(line.dueDateIso),
+      'Mês de Pagamento (YYYY-MM)': line.paymentMonthKey,
+      'Mês Alocação Caixa': line.paymentMonthLabel,
+      'Status': line.status,
+    })
+  );
+
+  // Tab 3: Custos_Embarques (Landed cost breakdown per MFX shipment)
+  const custosEmbarquesRows: Array<Record<string, string | number>> = processes.map((p) => {
+    const services = p.brokerFee + p.trucking + p.liFee + p.demurrageTotal + p.afrmm;
+    const landed = p.brlFob + p.totalCostBrl + p.impostos;
+    return {
+      'Ref MFX': p.ref,
+      'Fornecedor (NOME_FORNECEDOR)': p.exporter,
+      'POs Vinculados': p.poList,
+      'Elemento PEP': p.linha,
+      'Ato Concessório (AC)': p.ac,
+      'Modal': p.modal,
+      'Incoterm': p.incoterm,
+      'Moeda': p.currency,
+      'FOB Original': Math.round(p.invoiceValue * 100) / 100,
+      'Ptax': p.ptax,
+      'FOB (BRL)': Math.round(p.brlFob * 100) / 100,
+      'CIF (BRL)': Math.round(p.brlCif * 100) / 100,
+      'Frete Internacional (BRL)': Math.round(p.freightTotal * 100) / 100,
+      'Armazenagem (BRL)': Math.round(p.warehouse * 100) / 100,
+      'AFRMM (BRL)': Math.round(p.afrmm * 100) / 100,
+      'Despachante (BRL)': Math.round(p.brokerFee * 100) / 100,
+      'Frete Rodoviário (BRL)': Math.round(p.trucking * 100) / 100,
+      'Demurrage (BRL)': Math.round(p.demurrageTotal * 100) / 100,
+      'Serviços & Taxas Portuárias (BRL)': Math.round(services * 100) / 100,
+      'Impostos SAP DI (BRL)': Math.round(p.impostos * 100) / 100,
+      'Custo Logístico Total (BRL)': Math.round(p.totalCostBrl * 100) / 100,
+      'Custo Total Nacionalizado / Landed (BRL)': Math.round(landed * 100) / 100,
+      '% Custo / CIF': p.pctCostCif,
+      '% Custo / FOB': p.pctCostFob,
+      'Status Operacional': p.status,
+    };
+  });
+
+  return {
+    resumoMensalRows,
+    posAbertosEmbarcadosRows,
+    custosEmbarquesRows,
+  };
+}
+
+export function exportFinancialDepartmentWorkbook(
+  report: FinancialCashFlowReportResult,
+  processes: ShipmentProcessRow[]
+): void {
+  const {
+    resumoMensalRows,
+    posAbertosEmbarcadosRows,
+    custosEmbarquesRows,
+  } = buildFinancialDepartmentWorkbookSheets(report, processes);
+
+  const wb = XLSX.utils.book_new();
+  const wsTab1 = XLSX.utils.json_to_sheet(
+    resumoMensalRows.length > 0
+      ? resumoMensalRows
+      : [{ Aviso: 'Nenhum compromisso financeiro pendente.' }]
+  );
+  const wsTab2 = XLSX.utils.json_to_sheet(
+    posAbertosEmbarcadosRows.length > 0
+      ? posAbertosEmbarcadosRows
+      : [{ Aviso: 'Nenhum PO aberto ou embarque pendente.' }]
+  );
+  const wsTab3 = XLSX.utils.json_to_sheet(
+    custosEmbarquesRows.length > 0
+      ? custosEmbarquesRows
+      : [{ Aviso: 'Nenhum embarque MFX registrado.' }]
+  );
+
+  XLSX.utils.book_append_sheet(wb, wsTab1, 'Resumo_Mensal_Fornecedor');
+  XLSX.utils.book_append_sheet(wb, wsTab2, 'POs_Abertos_e_Embarcados');
+  XLSX.utils.book_append_sheet(wb, wsTab3, 'Custos_Embarques');
+
+  XLSX.writeFile(wb, 'MFX_Relatorio_Financeiro_Fluxo_Caixa_Comex.xlsx');
+}
+

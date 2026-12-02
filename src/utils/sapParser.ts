@@ -206,7 +206,8 @@ export function formatCurrency(value: number, currency = 'BRL'): string {
   try {
     return new Intl.NumberFormat('pt-BR', {
       style: 'currency',
-      currency: curr === 'USD' || curr === 'EUR' || curr === 'BRL' ? curr : 'USD',
+      currency:
+        curr === 'USD' || curr === 'EUR' || curr === 'GBP' || curr === 'BRL' ? curr : 'USD',
       minimumFractionDigits: 2,
       maximumFractionDigits: 2,
     }).format(safeVal);
@@ -543,7 +544,12 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
     BSART: String(pick(raw, 'BSART') || 'ZIMP').trim(),
     DATA_PEDIDO: parseExcelDate(pick(raw, 'DATA_PEDIDO', 'BEDAT')),
     FORNECEDOR: stripLeadingZeros(pick(raw, 'FORNECEDOR', 'LIFNR')),
-    NOME_FORNECEDOR: String(pick(raw, 'NOME_FORNECEDOR', 'NAME1') || '').trim(),
+    NOME_FORNECEDOR: String(
+      pick(raw, 'NOME_FORNECEDOR', 'NAME1') ||
+        matchedProc.NOME_FORNECEDOR ||
+        firstProc.NOME_FORNECEDOR ||
+        ''
+    ).trim(),
     NOME_COMPRADOR: String(pick(raw, 'NOME_COMPRADOR', 'EKNAM') || '').trim(),
     MATERIAL: stripLeadingZeros(pick(raw, 'MATERIAL', 'MATNR')),
     DESCRICAO_MATERIAL: String(pick(raw, 'DESCRICAO_MATERIAL', 'TXZ01') || '').trim(),
@@ -553,6 +559,12 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
     MOEDA: String(pick(raw, 'MOEDA', 'WAERS') || 'USD').trim().toUpperCase(),
     PRECO_UNITARIO: parseNumber(pick(raw, 'PRECO_UNITARIO', 'NETPR')),
     VALOR_LIQUIDO: parseNumber(pick(raw, 'VALOR_LIQUIDO', 'NETWR')),
+    ZTERM: String(
+      pick(raw, 'ZTERM', 'COND_PAGTO', 'CONDICAO_PAGAMENTO') ||
+        matchedProc.ZTERM ||
+        firstProc.ZTERM ||
+        ''
+    ).trim(),
 
     QUANTIDADE_PEDIDA: qtdPedida,
     QUANTIDADE_RECEBIDA_LIQUIDA: qtdRecebida,

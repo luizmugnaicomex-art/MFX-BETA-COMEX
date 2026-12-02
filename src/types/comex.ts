@@ -88,6 +88,8 @@ export interface ProcessDetailJson {
   VALOR_CIF_REAIS?: number | string;
   TAXA_DOLAR?: number | string;
   TAXA_EURO?: number | string;
+  ZTERM?: string;
+  NOME_FORNECEDOR?: string;
 }
 
 export interface FiscalDetailJson {
@@ -115,15 +117,19 @@ export interface FaturaJson {
 }
 
 export interface FinanceiroJson {
-  FI_BELNR: string;
+  FI_BELNR?: string;
   MIRO_BELNR?: string;
-  WRBTR: number;
-  WAERS: string;
+  WRBTR?: number;
+  WAERS?: string;
+  FI_WAERS?: string;
   ZFBDT?: string;
+  ZBD1T?: number | string;
+  ZTERM?: string;
   NETDT?: string;
   AUGBL?: string;
   AUGDT?: string;
   STATUS?: 'PAGO' | 'A VENCER' | 'VENCIDA';
+  ITENS_FINANCEIROS?: Array<Record<string, unknown>>;
 }
 
 export interface FupItemRow {
@@ -144,6 +150,7 @@ export interface FupItemRow {
   MOEDA: string;
   PRECO_UNITARIO: number;
   VALOR_LIQUIDO: number;
+  ZTERM?: string;
 
   // 2. Quantities, Stock & Delivery Schedule
   QUANTIDADE_PEDIDA: number;
@@ -1232,3 +1239,130 @@ export interface DrawbackAnalyticsResult {
   missingAcItems: DrawbackItemBalanceRow[];
   pepTraceability: DrawbackPepTraceabilityRow[];
 }
+
+export type CashFlowBucketType =
+  | 'FI_OPEN_MIRO'
+  | 'SHIPPED_IN_PROCESS'
+  | 'OPEN_PO_FORECAST';
+
+export type FinancialCashFlowStatus =
+  | 'VENCIDO'
+  | 'A VENCER'
+  | 'EMBARCADO'
+  | 'PO ABERTO';
+
+export interface FxSimulatorRates {
+  USD: number;
+  EUR: number;
+  GBP: number;
+}
+
+export interface PaymentLineOverride {
+  dueDate?: string;
+  termDays?: number;
+  zterm?: string;
+}
+
+export interface FinancialCashFlowLine {
+  id: string;
+  bucket: CashFlowBucketType;
+  bucketLabel: string;
+  supplierName: string;
+  supplierCode: string;
+  poNumber: string;
+  itemNumber: string;
+  processRef: string;
+  miroDoc: string;
+  fiDoc: string;
+  elementoPep: string;
+  pepDisplayLabel: string;
+  materialCode: string;
+  materialDesc: string;
+  pendingQty: number;
+  unit: string;
+  currency: string;
+  originalAmount: number;
+  merchandiseBrl: number;
+  customsLogisticsBrl: number;
+  estimatedBrl: number;
+  fxRateUsed: number;
+  baseDateIso: string;
+  zterm: string;
+  termDays: number;
+  dueDateIso: string;
+  paymentMonthKey: string;
+  paymentMonthLabel: string;
+  pivotColKey: string;
+  isOverdue: boolean;
+  status: FinancialCashFlowStatus;
+  hasOverride?: boolean;
+}
+
+export interface PivotMonthColumn {
+  key: string;
+  label: string;
+  isOverdue?: boolean;
+}
+
+export interface MonthlyCashFlowChartPoint {
+  colKey: string;
+  label: string;
+  isOverdue: boolean;
+  fiMiroBrl: number;
+  shippedMfxBrl: number;
+  openPoBrl: number;
+  totalBrl: number;
+}
+
+export interface SupplierMonthlyPivotRow {
+  supplierName: string;
+  supplierCode: string;
+  overdueBrl: number;
+  monthCellsBrl: Record<string, number>;
+  overdueByCurrency: Record<string, number>;
+  monthCellsByCurrency: Record<string, Record<string, number>>;
+  totalPendingBrl: number;
+  totalByCurrency: Record<string, number>;
+  lines: FinancialCashFlowLine[];
+}
+
+export interface SupplierPendingSummaryRow {
+  supplierName: string;
+  supplierCode: string;
+  openPoBrl: number;
+  openPoByCurrency: Record<string, number>;
+  shippedPendingBrl: number;
+  shippedByCurrency: Record<string, number>;
+  shippedCustomsLogisticsBrl: number;
+  postedUnpaidMiroBrl: number;
+  postedMiroByCurrency: Record<string, number>;
+  totalNetPendingBrl: number;
+  nextDueDateIso: string;
+  nextPaymentMonthLabel: string;
+  overdueBrl: number;
+  lines: FinancialCashFlowLine[];
+}
+
+export interface FinancialCashFlowReportResult {
+  ledger: FinancialCashFlowLine[];
+  bucket1Lines: FinancialCashFlowLine[];
+  bucket2Lines: FinancialCashFlowLine[];
+  bucket3Lines: FinancialCashFlowLine[];
+  pivotColumns: PivotMonthColumn[];
+  monthlyChart: MonthlyCashFlowChartPoint[];
+  pivotRows: SupplierMonthlyPivotRow[];
+  pivotTotalsBrl: Record<string, number>;
+  pivotTotalsByCurrency: Record<string, Record<string, number>>;
+  grandTotalPendingBrl: number;
+  grandTotalByCurrency: Record<string, number>;
+  supplierSummaries: SupplierPendingSummaryRow[];
+  kpis: {
+    totalFiMiroPendingBrl: number;
+    totalShippedPendingBrl: number;
+    totalOpenPoForecastBrl: number;
+    totalOverdueBrl: number;
+    totalPendingAllBrl: number;
+    supplierCount: number;
+  };
+}
+
