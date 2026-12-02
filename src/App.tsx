@@ -13,6 +13,7 @@ import {
   DollarSign,
   FileCheck2,
   Grid3x3,
+  Landmark,
   Layers,
   LogOut,
   Moon,
@@ -61,6 +62,7 @@ import { OrderStatusMatrix } from './components/OrderStatusMatrix';
 import { WeeklyDeliverySchedule } from './components/WeeklyDeliverySchedule';
 import { DrawbackControlPanel } from './components/DrawbackControlPanel';
 import { PaymentsCashFlow } from './components/PaymentsCashFlow';
+import { ImportTaxesPanel } from './components/ImportTaxesPanel';
 import { PartnerSwotCenter } from './components/PartnerSwotCenter';
 import { SapFupExplorer } from './components/SapFupExplorer';
 import { PqrControlPanel } from './components/PqrControlPanel';
@@ -102,6 +104,7 @@ type TabId =
   | 'numerario'
   | 'worth'
   | 'payments'
+  | 'importTaxes'
   | 'partners'
   | 'explorer';
 
@@ -758,6 +761,12 @@ export default function App() {
       section: 'intelligence',
       label: tr.nav.payments,
       icon: DollarSign,
+    },
+    {
+      id: 'importTaxes',
+      section: 'intelligence',
+      label: tr.nav.importTaxes,
+      icon: Landmark,
     },
     {
       id: 'partners',
@@ -1425,6 +1434,18 @@ export default function App() {
 
           {activeTab === 'payments' && (
             <PaymentsCashFlow items={filteredItems} processes={processes} />
+          )}
+
+          {activeTab === 'importTaxes' && (
+            <ImportTaxesPanel
+              items={filteredItems}
+              allItems={rawItems}
+              processes={processes}
+              onSelectProcess={(ref) => {
+                setSelectedProcessRef(ref);
+                setActiveTab('shipments');
+              }}
+            />
           )}
 
           {activeTab === 'partners' && (

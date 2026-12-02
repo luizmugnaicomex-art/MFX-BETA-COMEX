@@ -1517,3 +1517,190 @@ export interface WeeklyDeliveryScheduleResult {
   };
 }
 
+// ============================================================================
+// MODULE 7: ESTIMATED IMPORT TAXES & DUTIES (IMPOSTOS DE IMPORTAÇÃO)
+// ============================================================================
+
+export type ImportTaxRegimeType = 'DRAWBACK' | 'INTEGRAL';
+export type ImportTaxStatusType = 'REALIZADO_DI' | 'ESTIMADO';
+export type NcmRateSourceType = 'OVERRIDE_USUARIO' | 'HISTORICO_SAP' | 'PADRAO_BR';
+
+export interface NcmTaxRateConfig {
+  ncm: string;
+  iiPct: number;
+  ipiPct: number;
+  pisPct: number;
+  cofinsPct: number;
+  icmsPct: number;
+  source?: NcmRateSourceType;
+  itemCount?: number;
+  sampleDescription?: string;
+}
+
+export interface ImportTaxSimulatorAssumptions {
+  usdPtax: number;
+  eurPtax: number;
+  gbpPtax: number;
+  defaultFreightInsPct: number; // Default 6%
+  siscomexFeePerAdditionBrl: number; // Default R$ 154.23
+  defaultIcmsPct: number; // Default 18% (or 20.5% BA)
+  chargeIcmsOnDrawback: boolean; // Toggleable state rule for ICMS on Drawback
+  hideReceivedMigo: boolean; // Default true: hide MIGO OK items
+}
+
+export interface ImportTaxLineItem {
+  id: string;
+  poNumber: string;
+  itemNumber: string;
+  processRef: string;
+  diNumber: string;
+  supplierName: string;
+  supplierCode: string;
+  elementoPep: string;
+  pepDisplayLabel: string;
+  materialCode: string;
+  materialDesc: string;
+  ncm: string;
+  modal: ModalType;
+  modalLabel: string;
+  atoConcessorio: string;
+  taxRegime: ImportTaxRegimeType;
+  taxRegimeLabel: string;
+  taxStatus: ImportTaxStatusType;
+  taxStatusLabel: string;
+  isReceivedMigo: boolean;
+  pendingQty: number;
+  orderedQty: number;
+  unit: string;
+  currency: string;
+  fobOriginal: number;
+  ptaxUsed: number;
+  fobBrl: number;
+  freightAndInsuranceBrl: number;
+  valorAduaneiroBrl: number;
+  // Applied Rates (%)
+  iiRatePct: number;
+  ipiRatePct: number;
+  pisRatePct: number;
+  cofinsRatePct: number;
+  icmsRatePct: number;
+  rateSource: NcmRateSourceType;
+  // Effective Cash Disbursement Taxes (BRL)
+  iiBrl: number;
+  ipiBrl: number;
+  pisBrl: number;
+  cofinsBrl: number;
+  icmsBrl: number;
+  afrmmBrl: number;
+  siscomexBrl: number;
+  totalTaxesBrl: number;
+  // Drawback ROI / Savings (BRL)
+  fullTheoreticalTaxesBrl: number;
+  drawbackSavingsBrl: number;
+  // Disbursement Schedule
+  disbursementDateIso: string;
+  disbursementDateSource: string;
+  disbursementMonthKey: string; // 'YYYY-MM'
+  disbursementMonthLabel: string; // 'Dez/2026'
+  isCurrentOrNext30Days: boolean;
+}
+
+export interface MonthlyImportTaxScheduleRow {
+  monthKey: string; // 'YYYY-MM'
+  monthLabel: string; // 'Dez/2026'
+  itemCount: number;
+  processOrPoCount: number;
+  valorAduaneiroBrl: number;
+  iiBrl: number;
+  ipiBrl: number;
+  pisBrl: number;
+  cofinsBrl: number;
+  pisCofinsBrl: number;
+  icmsBrl: number;
+  afrmmBrl: number;
+  siscomexBrl: number;
+  afrmmSiscomexBrl: number;
+  totalTaxesBrl: number;
+  drawbackSavingsBrl: number;
+  realizadoBrl: number;
+  estimadoBrl: number;
+}
+
+export interface NcmTaxSummaryRow {
+  ncm: string;
+  sampleDescription: string;
+  itemCount: number;
+  drawbackItemCount: number;
+  integralItemCount: number;
+  rateSource: NcmRateSourceType;
+  iiRatePct: number;
+  ipiRatePct: number;
+  pisRatePct: number;
+  cofinsRatePct: number;
+  icmsRatePct: number;
+  valorAduaneiroBrl: number;
+  iiBrl: number;
+  ipiBrl: number;
+  pisCofinsBrl: number;
+  icmsBrl: number;
+  afrmmSiscomexBrl: number;
+  totalTaxesBrl: number;
+  drawbackSavingsBrl: number;
+  effectiveBurdenPct: number;
+}
+
+export interface PepTaxSummaryRow {
+  elementoPep: string;
+  pepDisplayLabel: string;
+  itemCount: number;
+  poCount: number;
+  shipmentCount: number;
+  drawbackItemCount: number;
+  integralItemCount: number;
+  drawbackCoveragePct: number;
+  valorAduaneiroBrl: number;
+  iiBrl: number;
+  ipiBrl: number;
+  pisCofinsBrl: number;
+  icmsBrl: number;
+  afrmmSiscomexBrl: number;
+  totalTaxesBrl: number;
+  drawbackSavingsBrl: number;
+}
+
+export interface EstimatedImportTaxesReportResult {
+  assumptions: ImportTaxSimulatorAssumptions;
+  referenceTodayIso: string;
+  lines: ImportTaxLineItem[];
+  monthlySchedule: MonthlyImportTaxScheduleRow[];
+  ncmSummaries: NcmTaxSummaryRow[];
+  pepSummaries: PepTaxSummaryRow[];
+  ncmRateCatalog: NcmTaxRateConfig[];
+  hiddenReceivedMigoCount: number;
+  kpis: {
+    totalEstimatedTaxesBrl: number;
+    totalRealizadoDiTaxesBrl: number;
+    totalForecastOnlyTaxesBrl: number;
+    next30DaysTaxesBrl: number;
+    currentMonthLabel: string;
+    drawbackSavingsBrl: number;
+    drawbackItemCount: number;
+    integralItemCount: number;
+    totalValorAduaneiroBrl: number;
+    effectiveTaxBurdenPct: number;
+    breakdown: {
+      icmsBrl: number;
+      iiIpiBrl: number;
+      pisCofinsBrl: number;
+      afrmmSiscomexBrl: number;
+      iiBrl: number;
+      ipiBrl: number;
+      pisBrl: number;
+      cofinsBrl: number;
+      afrmmBrl: number;
+      siscomexBrl: number;
+    };
+  };
+}
+
+

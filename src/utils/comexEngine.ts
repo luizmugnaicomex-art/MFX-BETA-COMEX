@@ -14,10 +14,15 @@ import type {
   DrawbackItemGovernance,
   DrawbackPepTraceabilityRow,
   EngineeringGateStatus,
+  EstimatedImportTaxesReportResult,
   FinancialCashFlowLine,
   FinancialCashFlowReportResult,
   FupItemRow,
   FxSimulatorRates,
+  ImportTaxLineItem,
+  ImportTaxRegimeType,
+  ImportTaxSimulatorAssumptions,
+  ImportTaxStatusType,
   KraljicOverride,
   KraljicQuadrant,
   MaterialAnalyticsResult,
@@ -26,7 +31,12 @@ import type {
   MatrixColumnMeta,
   MatrixMaterialRow,
   MatrixProjectSection,
+  ModalType,
   MonthlyCashFlowChartPoint,
+  MonthlyImportTaxScheduleRow,
+  NcmRateSourceType,
+  NcmTaxRateConfig,
+  NcmTaxSummaryRow,
   NumerarioAnalysisResult,
   NumerarioCostLine,
   NumerarioFinanceStatus,
@@ -36,6 +46,7 @@ import type {
   OrderStatusMatrixData,
   PartnerScorecard,
   PaymentLineOverride,
+  PepTaxSummaryRow,
   PivotMonthColumn,
   PqrClass,
   ProcessDetailJson,
@@ -8031,6 +8042,984 @@ export function buildMonthCalendarGrid(
     totalMonthCards,
   };
 }
+
+// ============================================================================
+// MODULE 7: SMART IMPORT TAX ENGINE (SAP ACTUALS + NCM RATE ESTIMATOR + DRAWBACK)
+// ============================================================================
+
+export const DEFAULT_IMPORT_TAX_ASSUMPTIONS: ImportTaxSimulatorAssumptions = {
+  usdPtax: 5.8,
+  eurPtax: 6.2,
+  gbpPtax: 7.35,
+  defaultFreightInsPct: 6,
+  siscomexFeePerAdditionBrl: 154.23,
+  defaultIcmsPct: 18,
+  chargeIcmsOnDrawback: false,
+  hideReceivedMigo: true,
+};
+
+const PT_SHORT_MONTH_NAMES: Record<string, string> = {
+  '01': 'Jan',
+  '02': 'Fev',
+  '03': 'Mar',
+  '04': 'Abr',
+  '05': 'Mai',
+  '06': 'Jun',
+  '07': 'Jul',
+  '08': 'Ago',
+  '09': 'Set',
+  '10': 'Out',
+  '11': 'Nov',
+  '12': 'Dez',
+};
+
+const EN_SHORT_MONTH_NAMES: Record<string, string> = {
+  '01': 'Jan',
+  '02': 'Feb',
+  '03': 'Mar',
+  '04': 'Apr',
+  '05': 'May',
+  '06': 'Jun',
+  '07': 'Jul',
+  '08': 'Aug',
+  '09': 'Sep',
+  '10': 'Oct',
+  '11': 'Nov',
+  '12': 'Dec',
+};
+
+const IT_SHORT_MONTH_NAMES: Record<string, string> = {
+  '01': 'Gen',
+  '02': 'Feb',
+  '03': 'Mar',
+  '04': 'Apr',
+  '05': 'Mag',
+  '06': 'Giu',
+  '07': 'Lug',
+  '08': 'Ago',
+  '09': 'Set',
+  '10': 'Ott',
+  '11': 'Nov',
+  '12': 'Dic',
+};
+
+export function formatTaxMonthLabel(
+  monthKey: string,
+  lang: 'pt' | 'en' | 'it' = 'pt'
+): string {
+  const m = (monthKey || '').match(/^(\d{4})-(\d{2})$/);
+  if (!m) return monthKey || '-';
+  const dict =
+    lang === 'en'
+      ? EN_SHORT_MONTH_NAMES
+      : lang === 'it'
+        ? IT_SHORT_MONTH_NAMES
+        : PT_SHORT_MONTH_NAMES;
+  return `${dict[m[2]] || m[2]}/${m[1]}`;
+}
+
+export function normalizePrimaryNcmCode(rawNcm: string | undefined | null): string {
+  const first = String(rawNcm || '')
+    .split(',')[0]
+    ?.trim();
+  if (!first || first === '-' || first.toUpperCase() === 'SEM NCM') {
+    return 'SEM NCM';
+  }
+  return first;
+}
+
+export function computeCascadingImportTaxes(params: {
+  valorAduaneiroBrl: number;
+  freteMaritimoBrl: number;
+  isMaritime: boolean;
+  siscomexFeeBrl: number;
+  rates: {
+    iiPct: number;
+    ipiPct: number;
+    pisPct: number;
+    cofinsPct: number;
+    icmsPct: number;
+  };
+  taxRegime: ImportTaxRegimeType;
+  chargeIcmsOnDrawback: boolean;
+}): {
+  iiBrl: number;
+  ipiBrl: number;
+  pisBrl: number;
+  cofinsBrl: number;
+  icmsBrl: number;
+  afrmmBrl: number;
+  siscomexBrl: number;
+  totalTaxesBrl: number;
+  fullTheoreticalTaxesBrl: number;
+  drawbackSavingsBrl: number;
+} {
+  const round2 = (v: number): number =>
+    Math.round((Number.isFinite(v) ? v : 0) * 100) / 100;
+
+  const va = Math.max(0, params.valorAduaneiroBrl);
+  const freteMar = Math.max(0, params.freteMaritimoBrl);
+  const siscomex = round2(Math.max(0, params.siscomexFeeBrl));
+
+  const iiPct = Math.max(0, params.rates.iiPct);
+  const ipiPct = Math.max(0, params.rates.ipiPct);
+  const pisPct = Math.max(0, params.rates.pisPct);
+  const cofinsPct = Math.max(0, params.rates.cofinsPct);
+  const icmsPct = Math.min(90, Math.max(0, params.rates.icmsPct));
+  const icmsDivisor = Math.max(0.05, 1 - icmsPct / 100);
+
+  // Full theoretical cascading Brazilian taxes
+  const fullIi = round2(va * (iiPct / 100));
+  const fullIpi = round2((va + fullIi) * (ipiPct / 100));
+  const fullPis = round2(va * (pisPct / 100));
+  const fullCofins = round2(va * (cofinsPct / 100));
+  const fullAfrmm = params.isMaritime ? round2(freteMar * 0.08) : 0;
+  const fullIcms = round2(
+    ((va + fullIi + fullIpi + fullPis + fullCofins + siscomex + fullAfrmm) / icmsDivisor) *
+      (icmsPct / 100)
+  );
+  const fullTheoreticalTaxesBrl = round2(
+    fullIi + fullIpi + fullPis + fullCofins + fullIcms + fullAfrmm + siscomex
+  );
+
+  if (params.taxRegime === 'DRAWBACK') {
+    const icmsDrawback = params.chargeIcmsOnDrawback
+      ? round2(((va + siscomex) / icmsDivisor) * (icmsPct / 100))
+      : 0;
+    const totalTaxesBrl = round2(siscomex + icmsDrawback);
+    const drawbackSavingsBrl = round2(
+      fullIi + fullIpi + fullPis + fullCofins + fullAfrmm + Math.max(0, fullIcms - icmsDrawback)
+    );
+    return {
+      iiBrl: 0,
+      ipiBrl: 0,
+      pisBrl: 0,
+      cofinsBrl: 0,
+      icmsBrl: icmsDrawback,
+      afrmmBrl: 0,
+      siscomexBrl: siscomex,
+      totalTaxesBrl,
+      fullTheoreticalTaxesBrl,
+      drawbackSavingsBrl,
+    };
+  }
+
+  return {
+    iiBrl: fullIi,
+    ipiBrl: fullIpi,
+    pisBrl: fullPis,
+    cofinsBrl: fullCofins,
+    icmsBrl: fullIcms,
+    afrmmBrl: fullAfrmm,
+    siscomexBrl: siscomex,
+    totalTaxesBrl: fullTheoreticalTaxesBrl,
+    fullTheoreticalTaxesBrl,
+    drawbackSavingsBrl: 0,
+  };
+}
+
+export function buildHistoricalNcmRateCatalog(
+  allItems: FupItemRow[],
+  ncmRateOverrides: Record<string, Partial<NcmTaxRateConfig>> = {},
+  defaultIcmsPct = 18
+): Map<string, NcmTaxRateConfig> {
+  const round2 = (v: number): number =>
+    Math.round((Number.isFinite(v) ? v : 0) * 100) / 100;
+
+  interface HistAcc {
+    ncm: string;
+    itemCount: number;
+    sampleDescription: string;
+    vaSum: number;
+    iiSum: number;
+    ipiSum: number;
+    pisSum: number;
+    cofinsSum: number;
+    icmsSum: number;
+    siscomexSum: number;
+    hasPositiveIntegralTaxes: boolean;
+  }
+
+  const accMap = new Map<string, HistAcc>();
+  for (const item of allItems) {
+    if (item.LOEKZ === 'L' || item.STATUS_ITEM_SAP === 'ITEM EXCLUIDO') continue;
+    const ncm = normalizePrimaryNcmCode(item.FUP_NCMS);
+    let acc = accMap.get(ncm);
+    if (!acc) {
+      acc = {
+        ncm,
+        itemCount: 0,
+        sampleDescription: item.DESCRICAO_MATERIAL || item.DESCRICAO_MATERIAL_INGLES || '-',
+        vaSum: 0,
+        iiSum: 0,
+        ipiSum: 0,
+        pisSum: 0,
+        cofinsSum: 0,
+        icmsSum: 0,
+        siscomexSum: 0,
+        hasPositiveIntegralTaxes: false,
+      };
+      accMap.set(ncm, acc);
+    }
+    acc.itemCount += 1;
+    if ((!acc.sampleDescription || acc.sampleDescription === '-') && item.DESCRICAO_MATERIAL) {
+      acc.sampleDescription = item.DESCRICAO_MATERIAL;
+    }
+
+    const va = item.FUP_VALOR_ADUANEIRO > 0 ? item.FUP_VALOR_ADUANEIRO : item.FUP_VALOR_MERCADORIA;
+    const taxTotal =
+      item.FUP_TOTAL_II_ITEM +
+      item.FUP_TOTAL_IPI_ITEM +
+      item.FUP_TOTAL_PIS_ITEM +
+      item.FUP_TOTAL_COFINS_ITEM +
+      item.FUP_TOTAL_ICMS_ITEM;
+    const cleanAc = formatAtoConcessorio(item.FUP_ATO_CONCESSORIO);
+
+    // Only learn positive ad-valorem tariff rates from rows that actually paid federal/state taxes
+    if (va > 0 && taxTotal > 0 && !cleanAc) {
+      acc.vaSum += va;
+      acc.iiSum += item.FUP_TOTAL_II_ITEM;
+      acc.ipiSum += item.FUP_TOTAL_IPI_ITEM;
+      acc.pisSum += item.FUP_TOTAL_PIS_ITEM;
+      acc.cofinsSum += item.FUP_TOTAL_COFINS_ITEM;
+      acc.icmsSum += item.FUP_TOTAL_ICMS_ITEM;
+      acc.siscomexSum += item.FUP_TOTAL_SISCOMEX_ITEM;
+      acc.hasPositiveIntegralTaxes = true;
+    }
+  }
+
+  const catalog = new Map<string, NcmTaxRateConfig>();
+
+  for (const [ncm, acc] of accMap.entries()) {
+    const userOv = ncmRateOverrides[ncm];
+    let iiPct = 12.6;
+    let ipiPct = 5.0;
+    let pisPct = 2.1;
+    let cofinsPct = 9.65;
+    let icmsPct = defaultIcmsPct;
+    let source: NcmRateSourceType = 'PADRAO_BR';
+
+    if (acc.hasPositiveIntegralTaxes && acc.vaSum > 0) {
+      const histIi = round2((acc.iiSum / acc.vaSum) * 100);
+      const histIpi = round2((acc.ipiSum / (acc.vaSum + acc.iiSum)) * 100);
+      const histPis = round2((acc.pisSum / acc.vaSum) * 100);
+      const histCofins = round2((acc.cofinsSum / acc.vaSum) * 100);
+      const icmsGrossBase =
+        acc.vaSum +
+        acc.iiSum +
+        acc.ipiSum +
+        acc.pisSum +
+        acc.cofinsSum +
+        acc.siscomexSum +
+        acc.icmsSum;
+      const histIcms =
+        icmsGrossBase > 0 && acc.icmsSum > 0
+          ? round2((acc.icmsSum / icmsGrossBase) * 100)
+          : defaultIcmsPct;
+
+      iiPct = histIi > 0 && histIi <= 60 ? histIi : 12.6;
+      ipiPct = histIpi >= 0 && histIpi <= 50 ? histIpi : 5.0;
+      pisPct = histPis > 0 && histPis <= 15 ? histPis : 2.1;
+      cofinsPct = histCofins > 0 && histCofins <= 30 ? histCofins : 9.65;
+      icmsPct = histIcms > 0 && histIcms <= 35 ? histIcms : defaultIcmsPct;
+      source = 'HISTORICO_SAP';
+    }
+
+    if (userOv) {
+      if (typeof userOv.iiPct === 'number' && Number.isFinite(userOv.iiPct)) iiPct = userOv.iiPct;
+      if (typeof userOv.ipiPct === 'number' && Number.isFinite(userOv.ipiPct)) ipiPct = userOv.ipiPct;
+      if (typeof userOv.pisPct === 'number' && Number.isFinite(userOv.pisPct)) pisPct = userOv.pisPct;
+      if (typeof userOv.cofinsPct === 'number' && Number.isFinite(userOv.cofinsPct)) {
+        cofinsPct = userOv.cofinsPct;
+      }
+      if (typeof userOv.icmsPct === 'number' && Number.isFinite(userOv.icmsPct)) {
+        icmsPct = userOv.icmsPct;
+      }
+      source = 'OVERRIDE_USUARIO';
+    }
+
+    catalog.set(ncm, {
+      ncm,
+      iiPct,
+      ipiPct,
+      pisPct,
+      cofinsPct,
+      icmsPct,
+      source,
+      itemCount: acc.itemCount,
+      sampleDescription: acc.sampleDescription,
+    });
+  }
+
+  return catalog;
+}
+
+export function buildEstimatedImportTaxesReport(
+  filteredItems: FupItemRow[],
+  processes: ShipmentProcessRow[],
+  options?: {
+    allItems?: FupItemRow[];
+    assumptions?: Partial<ImportTaxSimulatorAssumptions>;
+    ncmRateOverrides?: Record<string, Partial<NcmTaxRateConfig>>;
+    referenceTodayIso?: string;
+    lang?: 'pt' | 'en' | 'it';
+  }
+): EstimatedImportTaxesReportResult {
+  const round2 = (v: number): number =>
+    Math.round((Number.isFinite(v) ? v : 0) * 100) / 100;
+
+  const lang = options?.lang || 'pt';
+  const todayIso =
+    cleanValidIsoDate(options?.referenceTodayIso) ||
+    new Date().toISOString().slice(0, 10);
+  const next30DaysLimitIso = addDaysToIsoDate(todayIso, 30);
+  const currentMonthKey = todayIso.slice(0, 7);
+
+  const assumptions: ImportTaxSimulatorAssumptions = {
+    ...DEFAULT_IMPORT_TAX_ASSUMPTIONS,
+    ...(options?.assumptions || {}),
+  };
+
+  const allItems =
+    options?.allItems && options.allItems.length > 0 ? options.allItems : filteredItems;
+  const ncmCatalogMap = buildHistoricalNcmRateCatalog(
+    allItems,
+    options?.ncmRateOverrides || {},
+    assumptions.defaultIcmsPct
+  );
+
+  const processByRef = new Map<string, ShipmentProcessRow>();
+  for (const p of processes) {
+    processByRef.set(p.ref, p);
+  }
+
+  // Filter active rows (exclude deleted SAP items)
+  const activeRows = filteredItems.filter(
+    (item) =>
+      item.LOEKZ !== 'L' &&
+      item.STATUS_ITEM_SAP !== 'ITEM EXCLUIDO' &&
+      item.STATUS_PRAZO_ENTREGA !== 'ITEM EXCLUIDO'
+  );
+
+  let hiddenReceivedMigoCount = 0;
+  const candidateRows: FupItemRow[] = [];
+
+  for (const item of activeRows) {
+    const received = isItemOrOrderReceived(item);
+    if (received) {
+      hiddenReceivedMigoCount += 1;
+      if (assumptions.hideReceivedMigo) {
+        continue;
+      }
+    }
+    candidateRows.push(item);
+  }
+
+  // Group items by (processRef or PO) + NCM to prorate Siscomex addition fee & process-level freight/AFRMM
+  const additionGroupCounts = new Map<string, number>();
+  const processTotalFobOrigMap = new Map<string, number>();
+
+  for (const item of candidateRows) {
+    const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+    const ncm = normalizePrimaryNcmCode(item.FUP_NCMS);
+    const additionKey = procRef ? `PROC::${procRef}::${ncm}` : `PO::${item.PEDIDO}::${ncm}`;
+    additionGroupCounts.set(additionKey, (additionGroupCounts.get(additionKey) || 0) + 1);
+
+    if (procRef) {
+      const itemFobOrig =
+        item.QUANTIDADE_PENDENTE > 0 && item.PRECO_UNITARIO > 0
+          ? item.QUANTIDADE_PENDENTE * item.PRECO_UNITARIO
+          : item.VALOR_LIQUIDO;
+      processTotalFobOrigMap.set(
+        procRef,
+        (processTotalFobOrigMap.get(procRef) || 0) + Math.max(0, itemFobOrig)
+      );
+    }
+  }
+
+  const lines: ImportTaxLineItem[] = [];
+
+  for (const item of candidateRows) {
+    const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+    const linkedProc = procRef ? processByRef.get(procRef) : undefined;
+    const primaryProcessJson = item.processos[0] || {};
+    const ncm = normalizePrimaryNcmCode(item.FUP_NCMS);
+
+    const ncmConfig: NcmTaxRateConfig = ncmCatalogMap.get(ncm) || {
+      ncm,
+      iiPct: 12.6,
+      ipiPct: 5.0,
+      pisPct: 2.1,
+      cofinsPct: 9.65,
+      icmsPct: assumptions.defaultIcmsPct,
+      source: 'PADRAO_BR',
+      itemCount: 1,
+      sampleDescription: item.DESCRICAO_MATERIAL || '-',
+    };
+
+    // Step A: Determine Tax Regime (Drawback vs. Recolhimento Integral)
+    const rawAc =
+      item.FUP_ATO_CONCESSORIO ||
+      String(primaryProcessJson.NUM_ATO_CONCESS || '') ||
+      (linkedProc && linkedProc.ac !== '-' ? linkedProc.ac : '');
+    const cleanAc = formatAtoConcessorio(rawAc);
+    const taxRegime: ImportTaxRegimeType = cleanAc ? 'DRAWBACK' : 'INTEGRAL';
+    const taxRegimeLabel = cleanAc
+      ? `DRAWBACK (AC ${cleanAc})`
+      : 'RECOLHIMENTO INTEGRAL';
+
+    // Step B: Actual DI Taxes vs. Forward Estimation
+    const rawDi = (
+      item.NUM_DI ||
+      String(primaryProcessJson.NUM_DI || '') ||
+      (linkedProc && linkedProc.diNum !== '-' ? linkedProc.diNum : '')
+    ).trim();
+    const diNumber = rawDi && rawDi !== '-' ? rawDi : '-';
+
+    const sapTaxSum =
+      item.FUP_TOTAL_II_ITEM +
+      item.FUP_TOTAL_IPI_ITEM +
+      item.FUP_TOTAL_PIS_ITEM +
+      item.FUP_TOTAL_COFINS_ITEM +
+      item.FUP_TOTAL_ICMS_ITEM +
+      item.FUP_TOTAL_SISCOMEX_ITEM;
+
+    const hasDiDate = Boolean(
+      cleanValidIsoDate(item.DATA_DI || primaryProcessJson.DT_DI)
+    );
+    const isRealizadoDi = diNumber !== '-' || hasDiDate || sapTaxSum > 0;
+    const taxStatus: ImportTaxStatusType = isRealizadoDi ? 'REALIZADO_DI' : 'ESTIMADO';
+    const taxStatusLabel = isRealizadoDi ? 'REALIZADO (DI)' : 'ESTIMADO (Previsão)';
+
+    // Resolve Modal (M = Marítimo, A = Aéreo, R = Rodoviário)
+    const rawModal = (
+      item.FUP_TIPO_EMBARQUE ||
+      String(primaryProcessJson.TIPO_EMBARQUE || '') ||
+      (linkedProc?.modal === 'AÉREO'
+        ? 'A'
+        : linkedProc?.modal === 'RODOVIÁRIO'
+          ? 'R'
+          : linkedProc?.modal === 'MARÍTIMO'
+            ? 'M'
+            : '')
+    )
+      .trim()
+      .toUpperCase();
+    const modal: ModalType =
+      rawModal === 'A' ? 'A' : rawModal === 'R' ? 'R' : 'M';
+    const modalLabel =
+      modal === 'A' ? 'Aéreo' : modal === 'R' ? 'Rodoviário' : 'Marítimo';
+    const isMaritime = modal === 'M';
+
+    // Quantity & FOB Base
+    const isReceivedMigo = isItemOrOrderReceived(item);
+    const effectiveQty =
+      !isReceivedMigo && item.QUANTIDADE_PENDENTE > 0
+        ? item.QUANTIDADE_PENDENTE
+        : item.QUANTIDADE_PEDIDA;
+
+    const fobOriginal = round2(
+      !isReceivedMigo &&
+        item.QUANTIDADE_PENDENTE > 0 &&
+        item.PRECO_UNITARIO > 0
+        ? item.QUANTIDADE_PENDENTE * item.PRECO_UNITARIO
+        : item.QUANTIDADE_PEDIDA > 0 && !isReceivedMigo && item.QUANTIDADE_PENDENTE > 0
+          ? item.VALOR_LIQUIDO * (item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA)
+          : item.VALOR_LIQUIDO
+    );
+
+    const currency = (item.MOEDA || linkedProc?.currency || 'USD').trim().toUpperCase();
+
+    // Ptax Resolution:
+    // For REALIZADO_DI, prefer process/SAP recorded Ptax if > 0; for ESTIMADO, use live simulator Ptax bar
+    const liveFx =
+      currency === 'BRL'
+        ? 1
+        : currency === 'EUR'
+          ? assumptions.eurPtax
+          : currency === 'GBP'
+            ? assumptions.gbpPtax
+            : assumptions.usdPtax;
+
+    const sapFx =
+      currency === 'BRL'
+        ? 1
+        : currency === 'EUR'
+          ? item.FUP_TAXA_EURO_PROCESSO > 0
+            ? item.FUP_TAXA_EURO_PROCESSO
+            : liveFx
+          : item.FUP_TAXA_DOLAR_PROCESSO > 0
+            ? item.FUP_TAXA_DOLAR_PROCESSO
+            : liveFx;
+
+    const ptaxUsed = round2(isRealizadoDi ? sapFx : liveFx);
+
+    // Proration share within process
+    const procTotalFobOrig = procRef ? processTotalFobOrigMap.get(procRef) || 0 : 0;
+    const itemShareInProc =
+      procRef && procTotalFobOrig > 0
+        ? Math.min(1, Math.max(0, fobOriginal / procTotalFobOrig))
+        : 1;
+
+    const additionKey = procRef ? `PROC::${procRef}::${ncm}` : `PO::${item.PEDIDO}::${ncm}`;
+    const additionItemsCount = Math.max(1, additionGroupCounts.get(additionKey) || 1);
+    const proratedSiscomexFeeBrl = round2(
+      assumptions.siscomexFeePerAdditionBrl / additionItemsCount
+    );
+
+    let fobBrl = round2(fobOriginal * ptaxUsed);
+    if (isRealizadoDi && item.FUP_VALOR_MERCADORIA > 0) {
+      fobBrl = round2(item.FUP_VALOR_MERCADORIA);
+    }
+
+    const sapFreightInsBrl = round2(
+      item.FUP_TOTAL_FRETE_FISCAL_ITEM + item.FUP_TOTAL_SEGURO_FISCAL_ITEM
+    );
+    const procFreightBrl =
+      linkedProc && linkedProc.brlFrete > 0
+        ? round2(linkedProc.brlFrete * itemShareInProc)
+        : 0;
+
+    const freightAndInsuranceBrl =
+      sapFreightInsBrl > 0
+        ? sapFreightInsBrl
+        : procFreightBrl > 0
+          ? procFreightBrl
+          : round2(fobBrl * (Math.max(0, assumptions.defaultFreightInsPct) / 100));
+
+    const valorAduaneiroBrl =
+      isRealizadoDi && item.FUP_VALOR_ADUANEIRO > 0
+        ? round2(item.FUP_VALOR_ADUANEIRO)
+        : round2(fobBrl + freightAndInsuranceBrl);
+
+    // Compute cascading taxes & Drawback savings
+    const cascading = computeCascadingImportTaxes({
+      valorAduaneiroBrl,
+      freteMaritimoBrl: freightAndInsuranceBrl,
+      isMaritime,
+      siscomexFeeBrl: proratedSiscomexFeeBrl,
+      rates: {
+        iiPct: ncmConfig.iiPct,
+        ipiPct: ncmConfig.ipiPct,
+        pisPct: ncmConfig.pisPct,
+        cofinsPct: ncmConfig.cofinsPct,
+        icmsPct: ncmConfig.icmsPct,
+      },
+      taxRegime,
+      chargeIcmsOnDrawback: assumptions.chargeIcmsOnDrawback,
+    });
+
+    let iiBrl = cascading.iiBrl;
+    let ipiBrl = cascading.ipiBrl;
+    let pisBrl = cascading.pisBrl;
+    let cofinsBrl = cascading.cofinsBrl;
+    let icmsBrl = cascading.icmsBrl;
+    let afrmmBrl = cascading.afrmmBrl;
+    let siscomexBrl = cascading.siscomexBrl;
+    let totalTaxesBrl = cascading.totalTaxesBrl;
+    let drawbackSavingsBrl = cascading.drawbackSavingsBrl;
+
+    if (isRealizadoDi) {
+      const sapAfrmmProrated = round2(item.FUP_AFRMM_PROCESSO * itemShareInProc);
+      if (taxRegime === 'DRAWBACK') {
+        iiBrl = 0;
+        ipiBrl = 0;
+        pisBrl = 0;
+        cofinsBrl = 0;
+        afrmmBrl = 0;
+        siscomexBrl =
+          item.FUP_TOTAL_SISCOMEX_ITEM > 0
+            ? round2(item.FUP_TOTAL_SISCOMEX_ITEM)
+            : proratedSiscomexFeeBrl;
+        icmsBrl = assumptions.chargeIcmsOnDrawback
+          ? item.FUP_TOTAL_ICMS_ITEM > 0
+            ? round2(item.FUP_TOTAL_ICMS_ITEM)
+            : cascading.icmsBrl
+          : 0;
+        totalTaxesBrl = round2(siscomexBrl + icmsBrl);
+        drawbackSavingsBrl = cascading.drawbackSavingsBrl;
+      } else {
+        iiBrl = round2(item.FUP_TOTAL_II_ITEM);
+        ipiBrl = round2(item.FUP_TOTAL_IPI_ITEM);
+        pisBrl = round2(item.FUP_TOTAL_PIS_ITEM);
+        cofinsBrl = round2(item.FUP_TOTAL_COFINS_ITEM);
+        icmsBrl = round2(item.FUP_TOTAL_ICMS_ITEM);
+        siscomexBrl =
+          item.FUP_TOTAL_SISCOMEX_ITEM > 0
+            ? round2(item.FUP_TOTAL_SISCOMEX_ITEM)
+            : proratedSiscomexFeeBrl;
+        afrmmBrl = sapAfrmmProrated;
+        totalTaxesBrl = round2(
+          iiBrl + ipiBrl + pisBrl + cofinsBrl + icmsBrl + siscomexBrl + afrmmBrl
+        );
+        drawbackSavingsBrl = 0;
+      }
+    }
+
+    // Resolve Disbursement Date & Month (MMM/YYYY)
+    const diDateIso = cleanValidIsoDate(item.DATA_DI || primaryProcessJson.DT_DI);
+    const desembaracoIso = cleanValidIsoDate(
+      item.DATA_DESEMBARACO || primaryProcessJson.DT_DESEMBARACO
+    );
+    const etaIso = cleanValidIsoDate(
+      item.ETA ||
+        primaryProcessJson.DT_EFET_CHEG ||
+        primaryProcessJson.DT_PREV_CHEG_NAV ||
+        linkedProc?.eta
+    );
+    const entregaMfxIso = cleanValidIsoDate(
+      item.DATA_ENTREGA_MFX || primaryProcessJson.DATA_ENTREGA_MFX
+    );
+    const poExpectedIso = cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA);
+    const poOrderIso = cleanValidIsoDate(item.DATA_PEDIDO);
+
+    let disbursementDateIso = todayIso;
+    let disbursementDateSource = 'Previsão Atual';
+
+    if (diDateIso) {
+      disbursementDateIso = diDateIso;
+      disbursementDateSource = 'Data DI (DATA_DI)';
+    } else if (desembaracoIso) {
+      disbursementDateIso = desembaracoIso;
+      disbursementDateSource = 'Desembaraço (DATA_DESEMBARACO)';
+    } else if (etaIso) {
+      disbursementDateIso = etaIso;
+      disbursementDateSource = 'Chegada / ETA Processo';
+    } else if (entregaMfxIso) {
+      disbursementDateIso = addDaysToIsoDate(entregaMfxIso, -5);
+      disbursementDateSource = 'Entrega MFX (-5d Desembaraço)';
+    } else if (poExpectedIso) {
+      disbursementDateIso = addDaysToIsoDate(poExpectedIso, -7);
+      disbursementDateSource = 'Entrega Prevista PO (-7d Aduana)';
+    } else if (poOrderIso) {
+      disbursementDateIso = addDaysToIsoDate(poOrderIso, 45);
+      disbursementDateSource = 'Data PO (+45d Lead Time)';
+    }
+
+    const disbursementMonthKey = disbursementDateIso.slice(0, 7);
+    const disbursementMonthLabel = formatTaxMonthLabel(disbursementMonthKey, lang);
+    const isCurrentOrNext30Days =
+      disbursementMonthKey === currentMonthKey ||
+      (disbursementDateIso >= todayIso && disbursementDateIso <= next30DaysLimitIso);
+
+    const pepCode = (
+      item.projectCode ||
+      item.ELEMENTO_PEP ||
+      item.ELEMENTO_PEP_INTERNO ||
+      'SEM ELEMENTO PEP'
+    ).trim();
+    const pepDisplayLabel = (
+      item.projectDisplayLabel ||
+      item.DESCRICAO_ELEMENTO_PEP ||
+      pepCode
+    ).trim();
+
+    lines.push({
+      id: item.id,
+      poNumber: item.PEDIDO || '-',
+      itemNumber: item.ITEM_PEDIDO || '10',
+      processRef: procRef || '-',
+      diNumber,
+      supplierName: item.NOME_FORNECEDOR || '-',
+      supplierCode: stripLeadingZeros(item.FORNECEDOR || ''),
+      elementoPep: pepCode,
+      pepDisplayLabel,
+      materialCode: stripLeadingZeros(item.MATERIAL || '') || '-',
+      materialDesc: item.DESCRICAO_MATERIAL || item.DESCRICAO_MATERIAL_INGLES || '-',
+      ncm,
+      modal,
+      modalLabel,
+      atoConcessorio: cleanAc || 'SEM AC',
+      taxRegime,
+      taxRegimeLabel,
+      taxStatus,
+      taxStatusLabel,
+      isReceivedMigo,
+      pendingQty: effectiveQty,
+      orderedQty: item.QUANTIDADE_PEDIDA,
+      unit: item.UNIDADE || 'UN',
+      currency,
+      fobOriginal,
+      ptaxUsed,
+      fobBrl,
+      freightAndInsuranceBrl,
+      valorAduaneiroBrl,
+      iiRatePct: ncmConfig.iiPct,
+      ipiRatePct: ncmConfig.ipiPct,
+      pisRatePct: ncmConfig.pisPct,
+      cofinsRatePct: ncmConfig.cofinsPct,
+      icmsRatePct: ncmConfig.icmsPct,
+      rateSource: ncmConfig.source || 'PADRAO_BR',
+      iiBrl,
+      ipiBrl,
+      pisBrl,
+      cofinsBrl,
+      icmsBrl,
+      afrmmBrl,
+      siscomexBrl,
+      totalTaxesBrl,
+      fullTheoreticalTaxesBrl: cascading.fullTheoreticalTaxesBrl,
+      drawbackSavingsBrl,
+      disbursementDateIso,
+      disbursementDateSource,
+      disbursementMonthKey,
+      disbursementMonthLabel,
+      isCurrentOrNext30Days,
+    });
+  }
+
+  // Sort lines: chronological by disbursementDateIso, then by totalTaxesBrl descending
+  lines.sort(
+    (a, b) =>
+      a.disbursementDateIso.localeCompare(b.disbursementDateIso) ||
+      b.totalTaxesBrl - a.totalTaxesBrl
+  );
+
+  // Build Monthly Tax Schedule
+  const monthMap = new Map<
+    string,
+    MonthlyImportTaxScheduleRow & { refSet: Set<string> }
+  >();
+
+  for (const line of lines) {
+    let row = monthMap.get(line.disbursementMonthKey);
+    if (!row) {
+      row = {
+        monthKey: line.disbursementMonthKey,
+        monthLabel: line.disbursementMonthLabel,
+        itemCount: 0,
+        processOrPoCount: 0,
+        valorAduaneiroBrl: 0,
+        iiBrl: 0,
+        ipiBrl: 0,
+        pisBrl: 0,
+        cofinsBrl: 0,
+        pisCofinsBrl: 0,
+        icmsBrl: 0,
+        afrmmBrl: 0,
+        siscomexBrl: 0,
+        afrmmSiscomexBrl: 0,
+        totalTaxesBrl: 0,
+        drawbackSavingsBrl: 0,
+        realizadoBrl: 0,
+        estimadoBrl: 0,
+        refSet: new Set<string>(),
+      };
+      monthMap.set(line.disbursementMonthKey, row);
+    }
+    row.itemCount += 1;
+    row.refSet.add(line.processRef !== '-' ? line.processRef : `PO-${line.poNumber}`);
+    row.valorAduaneiroBrl = round2(row.valorAduaneiroBrl + line.valorAduaneiroBrl);
+    row.iiBrl = round2(row.iiBrl + line.iiBrl);
+    row.ipiBrl = round2(row.ipiBrl + line.ipiBrl);
+    row.pisBrl = round2(row.pisBrl + line.pisBrl);
+    row.cofinsBrl = round2(row.cofinsBrl + line.cofinsBrl);
+    row.pisCofinsBrl = round2(row.pisBrl + row.cofinsBrl);
+    row.icmsBrl = round2(row.icmsBrl + line.icmsBrl);
+    row.afrmmBrl = round2(row.afrmmBrl + line.afrmmBrl);
+    row.siscomexBrl = round2(row.siscomexBrl + line.siscomexBrl);
+    row.afrmmSiscomexBrl = round2(row.afrmmBrl + row.siscomexBrl);
+    row.totalTaxesBrl = round2(row.totalTaxesBrl + line.totalTaxesBrl);
+    row.drawbackSavingsBrl = round2(row.drawbackSavingsBrl + line.drawbackSavingsBrl);
+    if (line.taxStatus === 'REALIZADO_DI') {
+      row.realizadoBrl = round2(row.realizadoBrl + line.totalTaxesBrl);
+    } else {
+      row.estimadoBrl = round2(row.estimadoBrl + line.totalTaxesBrl);
+    }
+  }
+
+  const monthlySchedule: MonthlyImportTaxScheduleRow[] = Array.from(monthMap.values())
+    .map(({ refSet, ...rest }) => ({
+      ...rest,
+      processOrPoCount: refSet.size,
+    }))
+    .sort((a, b) => a.monthKey.localeCompare(b.monthKey));
+
+  // Build NCM Summary
+  const ncmMap = new Map<string, NcmTaxSummaryRow>();
+  for (const line of lines) {
+    let row = ncmMap.get(line.ncm);
+    if (!row) {
+      row = {
+        ncm: line.ncm,
+        sampleDescription: line.materialDesc,
+        itemCount: 0,
+        drawbackItemCount: 0,
+        integralItemCount: 0,
+        rateSource: line.rateSource,
+        iiRatePct: line.iiRatePct,
+        ipiRatePct: line.ipiRatePct,
+        pisRatePct: line.pisRatePct,
+        cofinsRatePct: line.cofinsRatePct,
+        icmsRatePct: line.icmsRatePct,
+        valorAduaneiroBrl: 0,
+        iiBrl: 0,
+        ipiBrl: 0,
+        pisCofinsBrl: 0,
+        icmsBrl: 0,
+        afrmmSiscomexBrl: 0,
+        totalTaxesBrl: 0,
+        drawbackSavingsBrl: 0,
+        effectiveBurdenPct: 0,
+      };
+      ncmMap.set(line.ncm, row);
+    }
+    row.itemCount += 1;
+    if (line.taxRegime === 'DRAWBACK') row.drawbackItemCount += 1;
+    else row.integralItemCount += 1;
+    row.valorAduaneiroBrl = round2(row.valorAduaneiroBrl + line.valorAduaneiroBrl);
+    row.iiBrl = round2(row.iiBrl + line.iiBrl);
+    row.ipiBrl = round2(row.ipiBrl + line.ipiBrl);
+    row.pisCofinsBrl = round2(row.pisCofinsBrl + line.pisBrl + line.cofinsBrl);
+    row.icmsBrl = round2(row.icmsBrl + line.icmsBrl);
+    row.afrmmSiscomexBrl = round2(row.afrmmSiscomexBrl + line.afrmmBrl + line.siscomexBrl);
+    row.totalTaxesBrl = round2(row.totalTaxesBrl + line.totalTaxesBrl);
+    row.drawbackSavingsBrl = round2(row.drawbackSavingsBrl + line.drawbackSavingsBrl);
+    row.effectiveBurdenPct =
+      row.valorAduaneiroBrl > 0
+        ? round2((row.totalTaxesBrl / row.valorAduaneiroBrl) * 100)
+        : 0;
+  }
+
+  const ncmSummaries = Array.from(ncmMap.values()).sort(
+    (a, b) =>
+      b.totalTaxesBrl + b.drawbackSavingsBrl - (a.totalTaxesBrl + a.drawbackSavingsBrl)
+  );
+
+  // Build PEP Summary
+  const pepMap = new Map<
+    string,
+    PepTaxSummaryRow & { poSet: Set<string>; procSet: Set<string> }
+  >();
+  for (const line of lines) {
+    let row = pepMap.get(line.elementoPep);
+    if (!row) {
+      row = {
+        elementoPep: line.elementoPep,
+        pepDisplayLabel: line.pepDisplayLabel,
+        itemCount: 0,
+        poCount: 0,
+        shipmentCount: 0,
+        drawbackItemCount: 0,
+        integralItemCount: 0,
+        drawbackCoveragePct: 0,
+        valorAduaneiroBrl: 0,
+        iiBrl: 0,
+        ipiBrl: 0,
+        pisCofinsBrl: 0,
+        icmsBrl: 0,
+        afrmmSiscomexBrl: 0,
+        totalTaxesBrl: 0,
+        drawbackSavingsBrl: 0,
+        poSet: new Set<string>(),
+        procSet: new Set<string>(),
+      };
+      pepMap.set(line.elementoPep, row);
+    }
+    row.itemCount += 1;
+    if (line.poNumber && line.poNumber !== '-') row.poSet.add(line.poNumber);
+    if (line.processRef && line.processRef !== '-') row.procSet.add(line.processRef);
+    if (line.taxRegime === 'DRAWBACK') row.drawbackItemCount += 1;
+    else row.integralItemCount += 1;
+    row.valorAduaneiroBrl = round2(row.valorAduaneiroBrl + line.valorAduaneiroBrl);
+    row.iiBrl = round2(row.iiBrl + line.iiBrl);
+    row.ipiBrl = round2(row.ipiBrl + line.ipiBrl);
+    row.pisCofinsBrl = round2(row.pisCofinsBrl + line.pisBrl + line.cofinsBrl);
+    row.icmsBrl = round2(row.icmsBrl + line.icmsBrl);
+    row.afrmmSiscomexBrl = round2(row.afrmmSiscomexBrl + line.afrmmBrl + line.siscomexBrl);
+    row.totalTaxesBrl = round2(row.totalTaxesBrl + line.totalTaxesBrl);
+    row.drawbackSavingsBrl = round2(row.drawbackSavingsBrl + line.drawbackSavingsBrl);
+  }
+
+  const pepSummaries: PepTaxSummaryRow[] = Array.from(pepMap.values())
+    .map(({ poSet, procSet, ...rest }) => ({
+      ...rest,
+      poCount: poSet.size,
+      shipmentCount: procSet.size,
+      drawbackCoveragePct:
+        rest.itemCount > 0
+          ? round2((rest.drawbackItemCount / rest.itemCount) * 100)
+          : 0,
+    }))
+    .sort(
+      (a, b) =>
+        b.totalTaxesBrl + b.drawbackSavingsBrl - (a.totalTaxesBrl + a.drawbackSavingsBrl)
+    );
+
+  // Executive KPIs
+  const iiBrl = round2(lines.reduce((s, l) => s + l.iiBrl, 0));
+  const ipiBrl = round2(lines.reduce((s, l) => s + l.ipiBrl, 0));
+  const pisBrl = round2(lines.reduce((s, l) => s + l.pisBrl, 0));
+  const cofinsBrl = round2(lines.reduce((s, l) => s + l.cofinsBrl, 0));
+  const icmsBrl = round2(lines.reduce((s, l) => s + l.icmsBrl, 0));
+  const afrmmBrl = round2(lines.reduce((s, l) => s + l.afrmmBrl, 0));
+  const siscomexBrl = round2(lines.reduce((s, l) => s + l.siscomexBrl, 0));
+  const totalEstimatedTaxesBrl = round2(lines.reduce((s, l) => s + l.totalTaxesBrl, 0));
+  const totalRealizadoDiTaxesBrl = round2(
+    lines
+      .filter((l) => l.taxStatus === 'REALIZADO_DI')
+      .reduce((s, l) => s + l.totalTaxesBrl, 0)
+  );
+  const totalForecastOnlyTaxesBrl = round2(
+    lines
+      .filter((l) => l.taxStatus === 'ESTIMADO')
+      .reduce((s, l) => s + l.totalTaxesBrl, 0)
+  );
+  const next30DaysTaxesBrl = round2(
+    lines
+      .filter((l) => l.isCurrentOrNext30Days)
+      .reduce((s, l) => s + l.totalTaxesBrl, 0)
+  );
+  const drawbackSavingsBrl = round2(
+    lines.reduce((s, l) => s + l.drawbackSavingsBrl, 0)
+  );
+  const totalValorAduaneiroBrl = round2(
+    lines.reduce((s, l) => s + l.valorAduaneiroBrl, 0)
+  );
+
+  const ncmRateCatalog = Array.from(ncmCatalogMap.values()).sort(
+    (a, b) => (b.itemCount || 0) - (a.itemCount || 0) || a.ncm.localeCompare(b.ncm)
+  );
+
+  return {
+    assumptions,
+    referenceTodayIso: todayIso,
+    lines,
+    monthlySchedule,
+    ncmSummaries,
+    pepSummaries,
+    ncmRateCatalog,
+    hiddenReceivedMigoCount,
+    kpis: {
+      totalEstimatedTaxesBrl,
+      totalRealizadoDiTaxesBrl,
+      totalForecastOnlyTaxesBrl,
+      next30DaysTaxesBrl,
+      currentMonthLabel: formatTaxMonthLabel(currentMonthKey, lang),
+      drawbackSavingsBrl,
+      drawbackItemCount: lines.filter((l) => l.taxRegime === 'DRAWBACK').length,
+      integralItemCount: lines.filter((l) => l.taxRegime === 'INTEGRAL').length,
+      totalValorAduaneiroBrl,
+      effectiveTaxBurdenPct:
+        totalValorAduaneiroBrl > 0
+          ? round2((totalEstimatedTaxesBrl / totalValorAduaneiroBrl) * 100)
+          : 0,
+      breakdown: {
+        icmsBrl,
+        iiIpiBrl: round2(iiBrl + ipiBrl),
+        pisCofinsBrl: round2(pisBrl + cofinsBrl),
+        afrmmSiscomexBrl: round2(afrmmBrl + siscomexBrl),
+        iiBrl,
+        ipiBrl,
+        pisBrl,
+        cofinsBrl,
+        afrmmBrl,
+        siscomexBrl,
+      },
+    },
+  };
+}
+
 
 
 

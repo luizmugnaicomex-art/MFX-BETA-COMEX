@@ -4,6 +4,7 @@ import autoTable from 'jspdf-autotable';
 import type {
   CashFlowEntry,
   DrawbackAnalyticsResult,
+  EstimatedImportTaxesReportResult,
   FinancialCashFlowReportResult,
   FupItemRow,
   MaterialProcurementItem,
@@ -1101,5 +1102,105 @@ export function exportWeeklyDeliverySchedulePdf(
 
   doc.save(`MFX_Programacao_Semanal_Planta0003_${schedule.weekStartIso}.pdf`);
 }
+
+export function buildImportTaxesWorkbookSheets(
+  report: EstimatedImportTaxesReportResult
+): {
+  cronogramaMensalRows: Array<Record<string, unknown>>;
+  detalhamentoRows: Array<Record<string, unknown>>;
+} {
+  const cronogramaMensalRows = report.monthlySchedule.map((m) => ({
+    'Mês Desembolso (MMM/YYYY)': m.monthLabel,
+    'Competência (YYYY-MM)': m.monthKey,
+    'Qtd Processos / POs': m.processOrPoCount,
+    'Qtd Itens': m.itemCount,
+    'Valor Aduaneiro Base (BRL)': m.valorAduaneiroBrl,
+    'II (BRL)': m.iiBrl,
+    'IPI (BRL)': m.ipiBrl,
+    'PIS (BRL)': m.pisBrl,
+    'COFINS (BRL)': m.cofinsBrl,
+    'ICMS (BRL)': m.icmsBrl,
+    'AFRMM (BRL)': m.afrmmBrl,
+    'Taxa Siscomex (BRL)': m.siscomexBrl,
+    'Total Numerário Impostos (BRL)': m.totalTaxesBrl,
+    'Realizado DI (BRL)': m.realizadoBrl,
+    'Estimado / Previsão (BRL)': m.estimadoBrl,
+    'Economia Drawback Suspenso (BRL)': m.drawbackSavingsBrl,
+  }));
+
+  const detalhamentoRows = report.lines.map((l) => ({
+    'Status Imposto': l.taxStatusLabel,
+    'Mês de Vencimento / Desembolso': l.disbursementMonthLabel,
+    'Data Prevista Desembolso': formatDateBr(l.disbursementDateIso),
+    'Base da Data': l.disbursementDateSource,
+    'Ref MFX': l.processRef,
+    'PO (PEDIDO)': l.poNumber,
+    'Item PO': l.itemNumber,
+    'DI': l.diNumber,
+    'Fornecedor (NOME_FORNECEDOR)': l.supplierName,
+    'Cód. Fornecedor': l.supplierCode || '-',
+    'ELEMENTO PEP': l.elementoPep,
+    'Projeto (PEP)': l.pepDisplayLabel,
+    'NCM (FUP_NCMS)': l.ncm,
+    'Material': l.materialCode,
+    'Descrição Material': l.materialDesc,
+    'Modal': l.modalLabel,
+    'Regime Tributário': l.taxRegimeLabel,
+    'Ato Concessório (AC)': l.atoConcessorio,
+    'Qtd Base': l.pendingQty,
+    'Unidade': l.unit,
+    'Moeda': l.currency,
+    'Valor FOB (Moeda Orig.)': l.fobOriginal,
+    'Taxa Ptax Aplicada': l.ptaxUsed,
+    'Valor FOB (BRL)': l.fobBrl,
+    'Frete + Seguro Estimado (BRL)': l.freightAndInsuranceBrl,
+    'Valor Aduaneiro Base (BRL)': l.valorAduaneiroBrl,
+    'Alíq. II (%)': l.iiRatePct,
+    'Alíq. IPI (%)': l.ipiRatePct,
+    'Alíq. PIS (%)': l.pisRatePct,
+    'Alíq. COFINS (%)': l.cofinsRatePct,
+    'Alíq. ICMS (%)': l.icmsRatePct,
+    'Fonte Alíquota NCM': l.rateSource,
+    'II (BRL)': l.iiBrl,
+    'IPI (BRL)': l.ipiBrl,
+    'PIS (BRL)': l.pisBrl,
+    'COFINS (BRL)': l.cofinsBrl,
+    'ICMS (BRL)': l.icmsBrl,
+    'AFRMM (BRL)': l.afrmmBrl,
+    'Taxa Siscomex (BRL)': l.siscomexBrl,
+    'Total Impostos a Recolher (BRL)': l.totalTaxesBrl,
+    'Economia Drawback (BRL)': l.drawbackSavingsBrl,
+  }));
+
+  return {
+    cronogramaMensalRows,
+    detalhamentoRows,
+  };
+}
+
+export function exportImportTaxesWorkbook(
+  report: EstimatedImportTaxesReportResult
+): void {
+  const { cronogramaMensalRows, detalhamentoRows } =
+    buildImportTaxesWorkbookSheets(report);
+
+  const wb = XLSX.utils.book_new();
+  const wsMonthly = XLSX.utils.json_to_sheet(
+    cronogramaMensalRows.length > 0
+      ? cronogramaMensalRows
+      : [{ Aviso: 'Nenhuma previsão mensal de impostos disponível para os filtros atuais.' }]
+  );
+  const wsDetailed = XLSX.utils.json_to_sheet(
+    detalhamentoRows.length > 0
+      ? detalhamentoRows
+      : [{ Aviso: 'Nenhum item de imposto encontrado para os filtros atuais.' }]
+  );
+
+  XLSX.utils.book_append_sheet(wb, wsMonthly, 'Cronograma_Mensal_Impostos');
+  XLSX.utils.book_append_sheet(wb, wsDetailed, 'Detalhamento_PO_Embarque_NCM');
+
+  XLSX.writeFile(wb, 'MFX_Previsao_Impostos_Importacao_Comex.xlsx');
+}
+
 
 

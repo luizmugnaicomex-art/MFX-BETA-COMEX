@@ -32,6 +32,8 @@ import {
   extractAvailableYears,
   filterFupItems,
   formatPaymentMonthLabel,
+  buildEstimatedImportTaxesReport,
+  computeCascadingImportTaxes,
   formatWeekRangeLabel,
   getMatrixItemPendingQty,
   getMondayOfWeekIso,
@@ -45,6 +47,7 @@ import {
 } from './comexEngine';
 import {
   buildFinancialDepartmentWorkbookSheets,
+  buildImportTaxesWorkbookSheets,
   buildOrderStatusMatrixAoa,
   buildWeeklyDeliveryScheduleSheets,
 } from './exportReports';
@@ -1711,6 +1714,125 @@ test('Module 6 Weekly Delivery Schedule resolves priority delivery dates, groups
   assert.equal(exportSheets.weekCardsRows.length, 1);
   assert.equal(exportSheets.warehouseItemsRows.length, 1);
 });
+
+test('Module 7 (buildEstimatedImportTaxesReport & computeCascadingImportTaxes) calculates cascading Brazilian taxes, Drawback ROI savings, NCM overrides, and Excel export tabs', () => {
+  // 1. Verify Cascading Brazilian Tax Formula (Recolhimento Integral vs Drawback)
+  const integralMath = computeCascadingImportTaxes({
+    valorAduaneiroBrl: 100000,
+    freteMaritimoBrl: 5000,
+    isMaritime: true,
+    siscomexFeeBrl: 154.23,
+    rates: {
+      iiPct: 12.6,
+      ipiPct: 5,
+      pisPct: 2.1,
+      cofinsPct: 9.65,
+      icmsPct: 18,
+    },
+    taxRegime: 'INTEGRAL',
+    chargeIcmsOnDrawback: false,
+  });
+
+  // II = 100,000 * 12.6% = 12,600
+  assert.equal(integralMath.iiBrl, 12600);
+  // IPI = (100,000 + 12,600) * 5% = 5,630
+  assert.equal(integralMath.ipiBrl, 5630);
+  // PIS = 100,000 * 2.1% = 2,100
+  assert.equal(integralMath.pisBrl, 2100);
+  // COFINS = 100,000 * 9.65% = 9,650
+  assert.equal(integralMath.cofinsBrl, 9650);
+  // AFRMM = 5,000 * 8% = 400
+  assert.equal(integralMath.afrmmBrl, 400);
+  // Siscomex = 154.23
+  assert.equal(integralMath.siscomexBrl, 154.23);
+  // ICMS Gross-up = ((100000 + 12600 + 5630 + 2100 + 9650 + 154.23 + 400) / (1 - 0.18)) * 0.18 = (130534.23 / 0.82) * 0.18 = 28,653.86
+  assert.equal(integralMath.icmsBrl, 28653.86);
+  assert.equal(integralMath.totalTaxesBrl, 59188.09);
+  assert.equal(integralMath.drawbackSavingsBrl, 0);
+
+  // Drawback Suspensão: Federal taxes (II, IPI, PIS, COFINS) + AFRMM + ICMS suspended, only Siscomex disbursed
+  const drawbackMath = computeCascadingImportTaxes({
+    valorAduaneiroBrl: 100000,
+    freteMaritimoBrl: 5000,
+    isMaritime: true,
+    siscomexFeeBrl: 154.23,
+    rates: {
+      iiPct: 12.6,
+      ipiPct: 5,
+      pisPct: 2.1,
+      cofinsPct: 9.65,
+      icmsPct: 18,
+    },
+    taxRegime: 'DRAWBACK',
+    chargeIcmsOnDrawback: false,
+  });
+
+  assert.equal(drawbackMath.iiBrl, 0);
+  assert.equal(drawbackMath.ipiBrl, 0);
+  assert.equal(drawbackMath.pisBrl, 0);
+  assert.equal(drawbackMath.cofinsBrl, 0);
+  assert.equal(drawbackMath.afrmmBrl, 0);
+  assert.equal(drawbackMath.icmsBrl, 0);
+  assert.equal(drawbackMath.siscomexBrl, 154.23);
+  assert.equal(drawbackMath.totalTaxesBrl, 154.23);
+  // Drawback savings = 59,188.09 - 154.23 = 59,033.86
+  assert.equal(drawbackMath.drawbackSavingsBrl, 59033.86);
+
+  // 2. Verify Full Report Engine on MFX Dataset (Pending-only default vs Full history)
+  const active = filterFupItems(INITIAL_MFX_SEED_DATA, BASE_FILTERS);
+  const processes = buildShipmentProcesses(active, {});
+
+  const pendingReport = buildEstimatedImportTaxesReport(active, processes, {
+    allItems: INITIAL_MFX_SEED_DATA,
+    referenceTodayIso: '2026-12-02',
+    assumptions: {
+      usdPtax: 5.8,
+      eurPtax: 6.2,
+      defaultFreightInsPct: 6,
+      hideReceivedMigo: true,
+    },
+  });
+
+  assert.ok(pendingReport.lines.length >= 6);
+  assert.ok(pendingReport.hiddenReceivedMigoCount >= 1);
+  assert.ok(pendingReport.kpis.totalEstimatedTaxesBrl > 0);
+  assert.ok(pendingReport.kpis.drawbackSavingsBrl > 0);
+  assert.ok(pendingReport.monthlySchedule.length >= 2);
+  assert.ok(pendingReport.ncmSummaries.length >= 3);
+  assert.ok(pendingReport.pepSummaries.length >= 3);
+
+  // Verify NCM Rate Override immediately recalculates taxes on ESTIMADO rows
+  const targetNcm = pendingReport.lines.find(
+    (l) => l.taxStatus === 'ESTIMADO' && l.taxRegime === 'INTEGRAL'
+  )?.ncm;
+  assert.ok(targetNcm);
+  const overriddenReport = buildEstimatedImportTaxesReport(active, processes, {
+    allItems: INITIAL_MFX_SEED_DATA,
+    referenceTodayIso: '2026-12-02',
+    assumptions: {
+      usdPtax: 5.8,
+      eurPtax: 6.2,
+      defaultFreightInsPct: 6,
+      hideReceivedMigo: true,
+    },
+    ncmRateOverrides: {
+      [targetNcm]: {
+        iiPct: 28,
+        ipiPct: 12,
+      },
+    },
+  });
+  assert.ok(
+    overriddenReport.kpis.totalEstimatedTaxesBrl >
+      pendingReport.kpis.totalEstimatedTaxesBrl
+  );
+
+  // 3. Verify 2-tab Excel Workbook Export structure
+  const sheets = buildImportTaxesWorkbookSheets(pendingReport);
+  assert.equal(sheets.cronogramaMensalRows.length, pendingReport.monthlySchedule.length);
+  assert.equal(sheets.detalhamentoRows.length, pendingReport.lines.length);
+});
+
 
 
 
