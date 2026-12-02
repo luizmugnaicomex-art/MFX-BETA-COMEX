@@ -1366,3 +1366,154 @@ export interface FinancialCashFlowReportResult {
   };
 }
 
+// ============================================================================
+// MODULE 6: WEEKLY DELIVERY SCHEDULE (CALENDAR & TASK BOARD PANEL)
+// ============================================================================
+
+export type WeeklyDeliveryCardTone = 'emerald' | 'cyan' | 'amber' | 'rose';
+
+export type WeeklyDeliveryDateSource =
+  | 'OVERRIDE_MANUAL'
+  | 'DATA_ENTREGA_MFX'
+  | 'DATA_DESEMBARACO'
+  | 'ETA_PROCESSO'
+  | 'DATA_ENTREGA_PREVISTA'
+  | 'ULTIMA_DATA_RECEBIMENTO';
+
+export interface WeeklyDeliveryCardOverride {
+  customDate?: string; // ISO YYYY-MM-DD
+  customStageNote?: string;
+  customTone?: WeeklyDeliveryCardTone;
+  updatedAtIso?: string;
+}
+
+export interface WeeklyDeliveryLineItem {
+  id: string;
+  poNumber: string;
+  itemNumber: string;
+  materialCode: string;
+  materialDesc: string;
+  materialDescEn: string;
+  ncm: string;
+  orderedQty: number;
+  receivedQty: number;
+  openOrIncomingQty: number;
+  unit: string;
+  currency: string;
+  netValue: number;
+  elementoPep: string;
+  pepDisplayLabel: string;
+  atoConcessorio: string;
+  processRef: string;
+  statusMigo: string;
+  statusPrazo: DeliveryStatus;
+  diasAtraso: number;
+  isReceived: boolean;
+  eta: string;
+  etd: string;
+  dataDesembaraco: string;
+  dataEntregaMfx: string;
+  dataEntregaPrevista: string;
+  ultimaDataRecebimento: string;
+}
+
+export interface WeeklyDeliveryTaskCard {
+  cardId: string;
+  groupType: 'MFX' | 'PO';
+  primaryRef: string;
+  processRef: string;
+  poList: string[];
+  primaryPo: string;
+  supplierName: string;
+  supplierCode: string;
+  buyerName: string;
+  elementoPep: string;
+  pepDisplayLabel: string;
+  pepList: string[];
+  ncmList: string[];
+  primaryNcm: string;
+  atoConcessorio: string;
+  blAwb: string;
+  diNumber: string;
+  canal: ParametrizationChannel;
+  modal: ModalType;
+  terminal: string;
+  broker: string;
+  transportadora: string;
+  fromPort: string;
+  toPort: string;
+  etd: string;
+  eta: string;
+  dataDesembaraco: string;
+  dataEntregaMfx: string;
+  baseDeliveryDate: string;
+  deliveryDate: string;
+  dateSource: WeeklyDeliveryDateSource;
+  dateSourceLabel: string;
+  hasManualOverride: boolean;
+  customStageNote?: string;
+  isReceivedMigo: boolean;
+  isOverdue: boolean;
+  isDelayedSap: boolean;
+  maxDelayDays: number;
+  tone: WeeklyDeliveryCardTone;
+  toneLabel: string;
+  progressStep: 1 | 2 | 3 | 4;
+  progressStageLabel: string;
+  isHeldDrawback: boolean;
+  totalItemsCount: number;
+  primaryUnit: string;
+  totalIncomingQtyPrimary: number;
+  qtyBreakdownByUnit: Array<{ unit: string; qty: number }>;
+  formattedQtySummary: string;
+  primaryMaterialDesc: string;
+  primaryMaterialCode: string;
+  totalNetValueUsdApprox: number;
+  lineItems: WeeklyDeliveryLineItem[];
+}
+
+export interface WeeklyDeliveryDayColumn {
+  dayIndex: number; // 0 (Mon) .. 6 (Sun)
+  dayShortLabel: string; // 'Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'
+  dayFullLabel: string;
+  dateIso: string; // 'YYYY-MM-DD'
+  dayMonthBr: string; // 'DD/MM'
+  isToday: boolean;
+  isWeekend: boolean;
+  cards: WeeklyDeliveryTaskCard[];
+  totalCards: number;
+  totalItems: number;
+  qtyByUnit: Array<{ unit: string; qty: number }>;
+  formattedTotalQty: string;
+}
+
+export interface WeeklyDeliveryScheduleResult {
+  weekStartIso: string; // Monday YYYY-MM-DD
+  weekEndIso: string; // Sunday YYYY-MM-DD
+  weekRangeLabel: string; // e.g. "30/Nov — 06/Dez/2026"
+  referenceTodayIso: string;
+  days: WeeklyDeliveryDayColumn[];
+  weekCards: WeeklyDeliveryTaskCard[];
+  overdueBacklogCards: WeeklyDeliveryTaskCard[];
+  upcomingFutureCards: WeeklyDeliveryTaskCard[];
+  allVisibleCards: WeeklyDeliveryTaskCard[];
+  activeWeeksSummary: Array<{
+    weekStartIso: string;
+    weekEndIso: string;
+    label: string;
+    cardCount: number;
+    inTransitCount: number;
+  }>;
+  kpis: {
+    totalDeliveriesThisWeek: number;
+    totalLineItemsThisWeek: number;
+    totalIncomingQtyThisWeekFormatted: string;
+    totalIncomingQtyThisWeekRaw: number;
+    inTransitMfxThisWeek: number;
+    clearedReadyThisWeek: number;
+    openPoDueThisWeek: number;
+    overdueBacklogCount: number;
+    overdueBacklogItemsCount: number;
+  };
+}
+

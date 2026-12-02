@@ -55,11 +55,19 @@ import type {
   SupplierMonthlyPivotRow,
   SupplierPendingSummaryRow,
   SwotData,
+  WeeklyDeliveryCardOverride,
+  WeeklyDeliveryCardTone,
+  WeeklyDeliveryDateSource,
+  WeeklyDeliveryDayColumn,
+  WeeklyDeliveryLineItem,
+  WeeklyDeliveryScheduleResult,
+  WeeklyDeliveryTaskCard,
 } from '../types/comex';
 import {
   cleanValidIsoDate,
   computeAuditReceiptStatus,
   daysBetween,
+  formatAtoConcessorio,
   formatDateBr,
   parseNumber,
   stripLeadingZeros,
@@ -7160,5 +7168,869 @@ export function buildFinancialCashFlowReport(
     },
   };
 }
+
+// ============================================================================
+// MODULE 6: WEEKLY DELIVERY SCHEDULE (CALENDAR & TASK BOARD ENGINE)
+// ============================================================================
+
+const PT_DAY_SHORT = ['Seg', 'Ter', 'Qua', 'Qui', 'Sex', 'Sáb', 'Dom'] as const;
+const EN_DAY_SHORT = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
+const IT_DAY_SHORT = ['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'] as const;
+
+const PT_DAY_FULL = [
+  'Segunda-feira',
+  'Terça-feira',
+  'Quarta-feira',
+  'Quinta-feira',
+  'Sexta-feira',
+  'Sábado',
+  'Domingo',
+] as const;
+const EN_DAY_FULL = [
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+  'Sunday',
+] as const;
+const IT_DAY_FULL = [
+  'Lunedì',
+  'Martedì',
+  'Mercoledì',
+  'Giovedì',
+  'Venerdì',
+  'Sabato',
+  'Domenica',
+] as const;
+
+export function getMondayOfWeekIso(dateIso: string): string {
+  const clean = cleanValidIsoDate(dateIso) || new Date().toISOString().slice(0, 10);
+  const [y, m, d] = clean.split('-').map(Number);
+  const dt = new Date(Date.UTC(y, m - 1, d));
+  const jsDay = dt.getUTCDay(); // 0 = Sun, 1 = Mon, ..., 6 = Sat
+  const diffToMonday = jsDay === 0 ? -6 : 1 - jsDay;
+  dt.setUTCDate(dt.getUTCDate() + diffToMonday);
+  return dt.toISOString().slice(0, 10);
+}
+
+export function formatWeekRangeLabel(
+  weekStartIso: string,
+  lang: 'pt-BR' | 'pt' | 'en' | 'it' = 'pt-BR'
+): string {
+  const startClean = getMondayOfWeekIso(weekStartIso);
+  const endClean = addDaysToIsoDate(startClean, 6);
+  const [y1, m1, d1] = startClean.split('-');
+  const [y2, m2, d2] = endClean.split('-');
+  const months =
+    lang === 'en' ? EN_MONTH_ABBR : lang === 'it' ? IT_MONTH_ABBR : PT_MONTH_ABBR;
+  const m1Label = months[Number(m1) - 1] || m1;
+  const m2Label = months[Number(m2) - 1] || m2;
+  if (y1 === y2) {
+    return `${d1}/${m1Label} — ${d2}/${m2Label}/${y2}`;
+  }
+  return `${d1}/${m1Label}/${y1} — ${d2}/${m2Label}/${y2}`;
+}
+
+export function formatQtyBreakdownSummary(
+  breakdown: Array<{ unit: string; qty: number }>
+): string {
+  if (!breakdown || breakdown.length === 0) return '0 UND';
+  return breakdown
+    .map(
+      (b) =>
+        `${b.qty.toLocaleString('pt-BR', { maximumFractionDigits: 2 })} ${b.unit}`
+    )
+    .join(' + ');
+}
+
+export function resolveFupItemDeliveryDate(
+  item: FupItemRow,
+  procObj?: ShipmentProcessRow
+): {
+  dateIso: string;
+  source: WeeklyDeliveryDateSource;
+  sourceLabel: string;
+} {
+  const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+  const procJson = findProcessJsonForRef(item.processos, procRef);
+  const isMigoReceived =
+    item.STATUS_MIGO === 'RECEBIDO' || item.STATUS_MIGO === 'RECEBIDO ACIMA DO PEDIDO';
+
+  // Priority 1: Confirmed / Scheduled Factory Arrival (DATA_ENTREGA_MFX)
+  const factoryDate =
+    cleanValidIsoDate(item.DATA_ENTREGA_MFX) ||
+    cleanValidIsoDate(procJson.DATA_ENTREGA_MFX) ||
+    cleanValidIsoDate(procObj?.etaFactory);
+  if (factoryDate) {
+    return {
+      dateIso: factoryDate,
+      source: 'DATA_ENTREGA_MFX',
+      sourceLabel: 'Chegada Fábrica (DATA_ENTREGA_MFX)',
+    };
+  }
+
+  // Priority 4 (when STATUS_MIGO is RECEBIDO / RECEBIDO ACIMA DO PEDIDO and no DATA_ENTREGA_MFX): Actual Warehouse Receipt (ULTIMA_DATA_RECEBIMENTO)
+  const migoDate = cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO);
+  if (isMigoReceived && migoDate) {
+    return {
+      dateIso: migoDate,
+      source: 'ULTIMA_DATA_RECEBIMENTO',
+      sourceLabel: 'Recebimento MIGO (ULTIMA_DATA_RECEBIMENTO)',
+    };
+  }
+
+  // Priority 2: Customs Clearance / Port Release + Transit (DATA_DESEMBARACO or ETA / FUP_ETA_ULTIMO_PROCESSO)
+  const clearanceDate =
+    cleanValidIsoDate(item.DATA_DESEMBARACO) ||
+    cleanValidIsoDate(procJson.DT_DESEMBARACO) ||
+    cleanValidIsoDate(procObj?.desCi);
+  if (clearanceDate) {
+    return {
+      dateIso: clearanceDate,
+      source: 'DATA_DESEMBARACO',
+      sourceLabel: 'Desembaraço / Liberação (DATA_DESEMBARACO)',
+    };
+  }
+
+  const etaDate =
+    cleanValidIsoDate(item.ETA) ||
+    cleanValidIsoDate(procJson.DT_EFET_CHEG) ||
+    cleanValidIsoDate(procJson.DT_PREV_CHEG_NAV) ||
+    cleanValidIsoDate(procObj?.eta);
+  if (etaDate) {
+    return {
+      dateIso: etaDate,
+      source: 'ETA_PROCESSO',
+      sourceLabel: 'Previsão ETA Embarque (ETA)',
+    };
+  }
+
+  // Priority 3: PO Expected Delivery Date (DATA_ENTREGA_PREVISTA / EINDT)
+  const poExpectedDate =
+    cleanValidIsoDate(item.DATA_ENTREGA_PREVISTA) ||
+    cleanValidIsoDate(item.DATA_PROGRAMACAO_FORNECIMENTO);
+  if (poExpectedDate) {
+    return {
+      dateIso: poExpectedDate,
+      source: 'DATA_ENTREGA_PREVISTA',
+      sourceLabel: 'Entrega Prevista PO (EINDT)',
+    };
+  }
+
+  // Priority 4 Fallback: Actual Warehouse Receipt or ETD / PO Date
+  if (migoDate) {
+    return {
+      dateIso: migoDate,
+      source: 'ULTIMA_DATA_RECEBIMENTO',
+      sourceLabel: 'Recebimento MIGO (ULTIMA_DATA_RECEBIMENTO)',
+    };
+  }
+
+  const fallbackIso =
+    cleanValidIsoDate(item.ETD) ||
+    cleanValidIsoDate(item.DATA_PEDIDO) ||
+    new Date().toISOString().slice(0, 10);
+
+  return {
+    dateIso: fallbackIso,
+    source: 'DATA_ENTREGA_PREVISTA',
+    sourceLabel: 'Entrega Prevista PO (EINDT)',
+  };
+}
+
+export function buildWeeklyDeliverySchedule(
+  items: FupItemRow[],
+  processes: ShipmentProcessRow[],
+  options?: {
+    selectedWeekStartIso?: string;
+    hideReceivedMigo?: boolean;
+    overrides?: Record<string, WeeklyDeliveryCardOverride>;
+    referenceTodayIso?: string;
+    lang?: 'pt-BR' | 'pt' | 'en' | 'it';
+  }
+): WeeklyDeliveryScheduleResult {
+  const todayIso =
+    cleanValidIsoDate(options?.referenceTodayIso) ||
+    new Date().toISOString().slice(0, 10);
+  const weekStartIso = getMondayOfWeekIso(options?.selectedWeekStartIso || todayIso);
+  const weekEndIso = addDaysToIsoDate(weekStartIso, 6);
+  const hideReceivedMigo =
+    options?.hideReceivedMigo !== undefined ? options.hideReceivedMigo : true;
+  const overrides = options?.overrides || {};
+  const lang = options?.lang || 'pt-BR';
+
+  const processByRef = new Map<string, ShipmentProcessRow>();
+  for (const p of processes) {
+    processByRef.set(p.ref, p);
+  }
+
+  // Step 1: Filter active (non-deleted) items and evaluate MIGO status
+  const activeItems = items.filter((item) => !isDeletedMatrixItem(item));
+
+  interface GroupedBucket {
+    cardId: string;
+    groupType: 'MFX' | 'PO';
+    primaryRef: string;
+    processRef: string;
+    baseDeliveryDate: string;
+    dateSource: WeeklyDeliveryDateSource;
+    dateSourceLabel: string;
+    isReceivedMigo: boolean;
+    rows: FupItemRow[];
+  }
+
+  const groupsMap = new Map<string, GroupedBucket>();
+
+  for (const item of activeItems) {
+    const isReceived = isItemOrOrderReceived(item);
+    if (hideReceivedMigo && isReceived) {
+      continue;
+    }
+
+    const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
+    const procObj = procRef ? processByRef.get(procRef) : undefined;
+    const resolved = resolveFupItemDeliveryDate(item, procObj);
+    const groupType: 'MFX' | 'PO' = procRef ? 'MFX' : 'PO';
+    const primaryRef = procRef || item.PEDIDO || item.id;
+    const statusTag = isReceived ? 'RCV' : 'OPEN';
+    // Group items sharing the same MFX Ref # or same PO on the same base date
+    const cardId = `${groupType}::${primaryRef}::${resolved.dateIso}::${statusTag}`;
+
+    const existing = groupsMap.get(cardId);
+    if (existing) {
+      existing.rows.push(item);
+    } else {
+      groupsMap.set(cardId, {
+        cardId,
+        groupType,
+        primaryRef,
+        processRef: procRef,
+        baseDeliveryDate: resolved.dateIso,
+        dateSource: resolved.source,
+        dateSourceLabel: resolved.sourceLabel,
+        isReceivedMigo: isReceived,
+        rows: [item],
+      });
+    }
+  }
+
+  // Step 2: Build WeeklyDeliveryTaskCard objects
+  const allVisibleCards: WeeklyDeliveryTaskCard[] = [];
+
+  for (const grp of groupsMap.values()) {
+    const firstRow = grp.rows[0];
+    const procRef = grp.processRef;
+    const procObj = procRef ? processByRef.get(procRef) : undefined;
+    const procJson = findProcessJsonForRef(firstRow.processos, procRef);
+    const ov = overrides[grp.cardId];
+
+    const overrideDate = cleanValidIsoDate(ov?.customDate);
+    const effectiveDeliveryDate = overrideDate || grp.baseDeliveryDate;
+    const hasManualOverride = Boolean(overrideDate && overrideDate !== grp.baseDeliveryDate);
+    const dateSource: WeeklyDeliveryDateSource = hasManualOverride
+      ? 'OVERRIDE_MANUAL'
+      : grp.dateSource;
+    const dateSourceLabel = hasManualOverride
+      ? `Reagendado (${formatDateBr(grp.baseDeliveryDate)} → ${formatDateBr(effectiveDeliveryDate)})`
+      : grp.dateSourceLabel;
+
+    const poSet = new Set<string>();
+    const pepSet = new Set<string>();
+    const ncmSet = new Set<string>();
+    const acSet = new Set<string>();
+    const unitTotals = new Map<string, number>();
+
+    let isDelayedSap = false;
+    let maxDelayDays = 0;
+    let totalNetValueUsdApprox = 0;
+
+    const lineItems: WeeklyDeliveryLineItem[] = grp.rows.map((row) => {
+      if (row.PEDIDO) poSet.add(row.PEDIDO);
+      const pepCode =
+        (
+          row.ELEMENTO_PEP ||
+          row.projectCode ||
+          row.ELEMENTO_PEP_INTERNO ||
+          row.DESCRICAO_ELEMENTO_PEP ||
+          ''
+        ).trim() || 'SEM ELEMENTO PEP';
+      const pepLabel = row.projectDisplayLabel || pepCode;
+      pepSet.add(pepLabel);
+
+      if (row.FUP_NCMS) {
+        for (const n of row.FUP_NCMS.split(',')) {
+          const cleanNcm = n.trim();
+          if (cleanNcm) ncmSet.add(cleanNcm);
+        }
+      }
+      if (row.FUP_ATO_CONCESSORIO) {
+        for (const a of row.FUP_ATO_CONCESSORIO.split(',')) {
+          const cleanAc = a.trim();
+          if (cleanAc) acSet.add(cleanAc);
+        }
+      }
+
+      const rowIsReceived = isItemOrOrderReceived(row);
+      const openOrIncomingQty = rowIsReceived
+        ? row.QUANTIDADE_RECEBIDA_LIQUIDA || row.QUANTIDADE_PEDIDA
+        : row.QUANTIDADE_PENDENTE > 0
+          ? row.QUANTIDADE_PENDENTE
+          : row.FUP_QUANTIDADE_DI || row.QUANTIDADE_PEDIDA;
+
+      const unit = (row.UNIDADE || 'UND').trim().toUpperCase();
+      unitTotals.set(unit, (unitTotals.get(unit) || 0) + openOrIncomingQty);
+
+      if (row.STATUS_PRAZO_ENTREGA === 'ATRASADO') {
+        isDelayedSap = true;
+      }
+      if (row.DIAS_ATRASO_ENTREGA > maxDelayDays) {
+        maxDelayDays = row.DIAS_ATRASO_ENTREGA;
+      }
+
+      const curr = (row.MOEDA || 'USD').toUpperCase();
+      const approxUsd =
+        curr === 'BRL'
+          ? row.VALOR_LIQUIDO / (row.FUP_TAXA_DOLAR_PROCESSO || 5.75)
+          : curr === 'EUR'
+            ? row.VALOR_LIQUIDO * 1.08
+            : row.VALOR_LIQUIDO;
+      totalNetValueUsdApprox += approxUsd;
+
+      return {
+        id: row.id,
+        poNumber: row.PEDIDO,
+        itemNumber: row.ITEM_PEDIDO,
+        materialCode: stripLeadingZeros(row.MATERIAL) || row.MATERIAL || '-',
+        materialDesc: row.DESCRICAO_MATERIAL || row.DESCRICAO_MATERIAL_INGLES || '-',
+        materialDescEn: row.DESCRICAO_MATERIAL_INGLES || '-',
+        ncm: row.FUP_NCMS || 'SEM NCM',
+        orderedQty: row.QUANTIDADE_PEDIDA,
+        receivedQty: row.QUANTIDADE_RECEBIDA_LIQUIDA,
+        openOrIncomingQty,
+        unit,
+        currency: row.MOEDA || 'USD',
+        netValue: row.VALOR_LIQUIDO,
+        elementoPep: pepCode,
+        pepDisplayLabel: pepLabel,
+        atoConcessorio: row.FUP_ATO_CONCESSORIO || '',
+        processRef: row.ULTIMO_PROCESSO_IMPORTACAO || '',
+        statusMigo: row.STATUS_MIGO,
+        statusPrazo: row.STATUS_PRAZO_ENTREGA,
+        diasAtraso: row.DIAS_ATRASO_ENTREGA,
+        isReceived: rowIsReceived,
+        eta: row.ETA,
+        etd: row.ETD,
+        dataDesembaraco: row.DATA_DESEMBARACO,
+        dataEntregaMfx: row.DATA_ENTREGA_MFX,
+        dataEntregaPrevista: row.DATA_ENTREGA_PREVISTA,
+        ultimaDataRecebimento: row.ULTIMA_DATA_RECEBIMENTO,
+      };
+    });
+
+    const poList = Array.from(poSet);
+    const primaryPo = poList[0] || firstRow.PEDIDO || '-';
+    const pepList = Array.from(pepSet);
+    const firstPepCode =
+      (
+        firstRow.ELEMENTO_PEP ||
+        firstRow.projectCode ||
+        firstRow.ELEMENTO_PEP_INTERNO ||
+        firstRow.DESCRICAO_ELEMENTO_PEP ||
+        ''
+      ).trim() || 'SEM ELEMENTO PEP';
+    const pepDisplayLabel = pepList[0] || firstRow.projectDisplayLabel || firstPepCode;
+    const ncmList = Array.from(ncmSet);
+    const primaryNcm = ncmList[0] || 'SEM NCM';
+
+    const supplierName =
+      (firstRow.NOME_FORNECEDOR || procJson.NOME_FORNECEDOR || procObj?.exporter || '').trim() ||
+      (firstRow.FORNECEDOR ? `FORNECEDOR ${firstRow.FORNECEDOR}` : 'FORNECEDOR NÃO IDENTIFICADO');
+    const supplierCode = stripLeadingZeros(firstRow.FORNECEDOR) || firstRow.FORNECEDOR || '';
+
+    const atoConcessorio =
+      Array.from(acSet)
+        .map((a) => formatAtoConcessorio(a))
+        .filter(Boolean)
+        .join(', ') ||
+      formatAtoConcessorio(procJson.NUM_ATO_CONCESS || procObj?.ac || '') ||
+      '';
+    const blAwb =
+      (
+        firstRow.CONHECIMENTO_EMBARQUE ||
+        procJson.CONHECIMENTO_EMBARQUE ||
+        procJson.BL_AWB ||
+        procJson.NUM_BL ||
+        procObj?.blAwb ||
+        ''
+      ).trim() || '-';
+    const diNumber =
+      (firstRow.NUM_DI || procJson.NUM_DI || procObj?.diNum || '').trim() || '-';
+    const canal: FupItemRow['FUP_CANAL_PARAMETRIZACAO'] =
+      firstRow.FUP_CANAL_PARAMETRIZACAO ||
+      ((procJson.CANAL_PARAMETRIZ || '') as FupItemRow['FUP_CANAL_PARAMETRIZACAO']);
+    const modal = firstRow.FUP_TIPO_EMBARQUE || '';
+    const terminal =
+      (procJson.TERMINAL_ATRAC || procObj?.terminal || '').trim() ||
+      (modal === 'A' ? 'TECA SSA / GRU' : procRef ? 'TECON SSA' : '-');
+    const rawBroker = (procJson.DESPACHANTE || procObj?.broker || '').trim();
+    const strippedBroker = stripLeadingZeros(rawBroker);
+    const broker = !strippedBroker
+      ? procRef
+        ? 'OMEGA'
+        : '-'
+      : /^\d+$/.test(strippedBroker)
+        ? `OMEGA (${strippedBroker})`
+        : strippedBroker;
+    const transportadora =
+      stripLeadingZeros((procJson.TRANSP_DI || procObj?.transportadora || '').trim()) || '-';
+    const fromPort =
+      (procJson.PORTO_EMBRAQUE || procObj?.fromPort || '').trim() || '-';
+    const toPort = (procJson.PORTO_DESTINO || '').trim() || '-';
+
+    const etd =
+      cleanValidIsoDate(firstRow.ETD) ||
+      cleanValidIsoDate(procJson.DT_CONFIRM_EMBARQUE) ||
+      cleanValidIsoDate(procObj?.etd);
+    const eta =
+      cleanValidIsoDate(firstRow.ETA) ||
+      cleanValidIsoDate(procJson.DT_EFET_CHEG) ||
+      cleanValidIsoDate(procJson.DT_PREV_CHEG_NAV) ||
+      cleanValidIsoDate(procObj?.eta);
+    const dataDesembaraco =
+      cleanValidIsoDate(firstRow.DATA_DESEMBARACO) ||
+      cleanValidIsoDate(procJson.DT_DESEMBARACO) ||
+      cleanValidIsoDate(procObj?.desCi);
+    const dataEntregaMfx =
+      cleanValidIsoDate(firstRow.DATA_ENTREGA_MFX) ||
+      cleanValidIsoDate(procJson.DATA_ENTREGA_MFX) ||
+      cleanValidIsoDate(procObj?.etaFactory);
+
+    const fiscalRegime = (
+      firstRow.detalhesFiscais[0]?.REGIME_TRIBUTARIO ||
+      procJson.REGIME_TRIBUTARIO ||
+      procObj?.regTrib ||
+      ''
+    ).toUpperCase();
+    const isHeldDrawback =
+      procObj?.status === 'PARADO AG. DRAWBACK' ||
+      fiscalRegime.includes('AGUARDANDO VINCULAÇÃO AC') ||
+      fiscalRegime.includes('PARADO');
+
+    const isOverdue =
+      !grp.isReceivedMigo &&
+      (Boolean(effectiveDeliveryDate && effectiveDeliveryDate < todayIso) ||
+        (isDelayedSap && !hasManualOverride));
+
+    // Determine 4-Step Mini Progress Bar Stage (1..4)
+    let progressStep: 1 | 2 | 3 | 4 = 1;
+    let progressStageLabel = '1/4 · PO ABERTO · AG. EMBARQUE';
+
+    if (
+      grp.isReceivedMigo ||
+      procObj?.status === 'ENTREGUE' ||
+      Boolean(dataEntregaMfx && dataEntregaMfx <= todayIso)
+    ) {
+      progressStep = 4;
+      progressStageLabel = grp.isReceivedMigo
+        ? '4/4 · ENTREGUE MFX (MIGO OK)'
+        : '4/4 · CHEGADA FÁBRICA MFX';
+    } else if (
+      Boolean(dataDesembaraco) ||
+      (diNumber && diNumber !== '-') ||
+      Boolean(canal) ||
+      procObj?.status === 'AG. DESEMBARAÇO'
+    ) {
+      progressStep = 3;
+      if (dataDesembaraco) {
+        progressStageLabel = '3/4 · DESEMBARAÇADO · ROTA FÁBRICA';
+      } else if (canal === 'VD') {
+        progressStageLabel = '3/4 · CANAL VERDE · LIBERAÇÃO DI';
+      } else if (canal === 'AM') {
+        progressStageLabel = '3/4 · CANAL AMARELO · EXAME DOC.';
+      } else if (canal === 'VM') {
+        progressStageLabel = '3/4 · CANAL VERMELHO · FISCALIZAÇÃO';
+      } else if (canal === 'CZ') {
+        progressStageLabel = '3/4 · CANAL CINZA · AUDITORIA';
+      } else {
+        progressStageLabel = '3/4 · AG. DESEMBARAÇO ADUANEIRO';
+      }
+    } else if (
+      Boolean(procRef) &&
+      !isHeldDrawback &&
+      (Boolean(etd) || Boolean(eta) || (blAwb && blAwb !== '-') || procObj?.status === 'EM TRÂNSITO')
+    ) {
+      progressStep = 2;
+      progressStageLabel =
+        modal === 'A'
+          ? '2/4 · EMBARCADO · TRÂNSITO AÉREO'
+          : '2/4 · EMBARCADO · TRÂNSITO MARÍTIMO';
+    } else {
+      progressStep = 1;
+      if (isHeldDrawback) {
+        progressStageLabel = '1/4 · PARADO AG. DRAWBACK';
+      } else if (procRef) {
+        progressStageLabel = '1/4 · AG. PRONTIDÃO DA CARGA';
+      } else {
+        progressStageLabel = '1/4 · PO ABERTO · AG. EMBARQUE';
+      }
+    }
+
+    if (ov?.customStageNote?.trim()) {
+      progressStageLabel = ov.customStageNote.trim();
+    }
+
+    // Semantic Color Tone:
+    // Emerald = Cleared / Ready for Factory (or Received MIGO)
+    // Cyan = In-Transit MFX Shipment
+    // Amber = Open PO Due
+    // Rose = Delayed / Urgent (or Held Drawback / Red Channel)
+    let tone: WeeklyDeliveryCardTone = 'amber';
+    let toneLabel = 'PO Aberto Programado';
+
+    if (ov?.customTone) {
+      tone = ov.customTone;
+      toneLabel =
+        tone === 'emerald'
+          ? 'Liberado / Pronto Fábrica'
+          : tone === 'cyan'
+            ? 'Em Trânsito (MFX)'
+            : tone === 'rose'
+              ? 'Atrasado / Urgente'
+              : 'PO Aberto Programado';
+    } else if (
+      grp.isReceivedMigo ||
+      Boolean(dataDesembaraco) ||
+      Boolean(dataEntregaMfx) ||
+      canal === 'VD'
+    ) {
+      tone = 'emerald';
+      toneLabel = grp.isReceivedMigo
+        ? 'Recebido Planta 0003 (MIGO OK)'
+        : 'Liberado / Pronto p/ Fábrica';
+    } else if (isHeldDrawback || canal === 'VM' || isOverdue) {
+      tone = 'rose';
+      toneLabel = isHeldDrawback
+        ? 'Parado Ag. Drawback'
+        : 'Atrasado / Urgente';
+    } else if (Boolean(procRef)) {
+      tone = 'cyan';
+      toneLabel = 'Embarque MFX em Trânsito';
+    } else {
+      tone = 'amber';
+      toneLabel = 'PO Aberto Programado';
+    }
+
+    const qtyBreakdownByUnit = Array.from(unitTotals.entries())
+      .map(([unit, qty]) => ({
+        unit,
+        qty: Math.round(qty * 100) / 100,
+      }))
+      .sort((a, b) => b.qty - a.qty);
+
+    const primaryUnit = qtyBreakdownByUnit[0]?.unit || firstRow.UNIDADE || 'UND';
+    const totalIncomingQtyPrimary = qtyBreakdownByUnit[0]?.qty || 0;
+    const formattedQtySummary = formatQtyBreakdownSummary(qtyBreakdownByUnit);
+
+    // Primary material description (highest open qty line item)
+    const sortedLines = [...lineItems].sort(
+      (a, b) => b.openOrIncomingQty - a.openOrIncomingQty
+    );
+    const topLine = sortedLines[0] || lineItems[0];
+
+    allVisibleCards.push({
+      cardId: grp.cardId,
+      groupType: grp.groupType,
+      primaryRef: grp.primaryRef,
+      processRef: procRef,
+      poList,
+      primaryPo,
+      supplierName,
+      supplierCode,
+      buyerName: firstRow.NOME_COMPRADOR || '-',
+      elementoPep: firstPepCode,
+      pepDisplayLabel,
+      pepList,
+      ncmList,
+      primaryNcm,
+      atoConcessorio,
+      blAwb,
+      diNumber,
+      canal,
+      modal,
+      terminal,
+      broker,
+      transportadora,
+      fromPort,
+      toPort,
+      etd,
+      eta,
+      dataDesembaraco,
+      dataEntregaMfx,
+      baseDeliveryDate: grp.baseDeliveryDate,
+      deliveryDate: effectiveDeliveryDate,
+      dateSource,
+      dateSourceLabel,
+      hasManualOverride,
+      customStageNote: ov?.customStageNote,
+      isReceivedMigo: grp.isReceivedMigo,
+      isOverdue,
+      isDelayedSap,
+      maxDelayDays,
+      tone,
+      toneLabel,
+      progressStep,
+      progressStageLabel,
+      isHeldDrawback,
+      totalItemsCount: lineItems.length,
+      primaryUnit,
+      totalIncomingQtyPrimary,
+      qtyBreakdownByUnit,
+      formattedQtySummary,
+      primaryMaterialDesc: topLine?.materialDesc || '-',
+      primaryMaterialCode: topLine?.materialCode || '-',
+      totalNetValueUsdApprox: Math.round(totalNetValueUsdApprox * 100) / 100,
+      lineItems,
+    });
+  }
+
+  // Sort cards deterministically: by deliveryDate, then MFX shipments first, then supplier
+  allVisibleCards.sort((a, b) => {
+    if (a.deliveryDate !== b.deliveryDate) {
+      return a.deliveryDate.localeCompare(b.deliveryDate);
+    }
+    if (a.groupType !== b.groupType) {
+      return a.groupType === 'MFX' ? -1 : 1;
+    }
+    return a.supplierName.localeCompare(b.supplierName);
+  });
+
+  // Step 3: Build the 7 Day Columns (Monday -> Sunday) for the active week
+  const shortNames =
+    lang === 'en' ? EN_DAY_SHORT : lang === 'it' ? IT_DAY_SHORT : PT_DAY_SHORT;
+  const fullNames =
+    lang === 'en' ? EN_DAY_FULL : lang === 'it' ? IT_DAY_FULL : PT_DAY_FULL;
+
+  const days: WeeklyDeliveryDayColumn[] = [];
+  const weekCards: WeeklyDeliveryTaskCard[] = [];
+
+  for (let i = 0; i < 7; i++) {
+    const dateIso = addDaysToIsoDate(weekStartIso, i);
+    const [, mm, dd] = dateIso.split('-');
+    const dayCards = allVisibleCards.filter((c) => c.deliveryDate === dateIso);
+    weekCards.push(...dayCards);
+
+    const dayUnitTotals = new Map<string, number>();
+    let totalItems = 0;
+    for (const c of dayCards) {
+      totalItems += c.totalItemsCount;
+      for (const u of c.qtyBreakdownByUnit) {
+        dayUnitTotals.set(u.unit, (dayUnitTotals.get(u.unit) || 0) + u.qty);
+      }
+    }
+    const qtyByUnit = Array.from(dayUnitTotals.entries())
+      .map(([unit, qty]) => ({ unit, qty: Math.round(qty * 100) / 100 }))
+      .sort((a, b) => b.qty - a.qty);
+
+    days.push({
+      dayIndex: i,
+      dayShortLabel: shortNames[i],
+      dayFullLabel: fullNames[i],
+      dateIso,
+      dayMonthBr: `${dd}/${mm}`,
+      isToday: dateIso === todayIso,
+      isWeekend: i >= 5,
+      cards: dayCards,
+      totalCards: dayCards.length,
+      totalItems,
+      qtyByUnit,
+      formattedTotalQty:
+        qtyByUnit.length > 0 ? formatQtyBreakdownSummary(qtyByUnit) : '0',
+    });
+  }
+
+  // Step 4: Overdue / Reschedule Backlog (cards falling in previous weeks before weekStartIso without MIGO)
+  const overdueBacklogCards = allVisibleCards
+    .filter(
+      (c) =>
+        !c.isReceivedMigo &&
+        c.deliveryDate < weekStartIso &&
+        (c.isOverdue || c.isDelayedSap || c.deliveryDate < todayIso)
+    )
+    .sort((a, b) => b.deliveryDate.localeCompare(a.deliveryDate));
+
+  const upcomingFutureCards = allVisibleCards.filter(
+    (c) => c.deliveryDate > weekEndIso
+  );
+
+  // Step 5: Compute Active Weeks Summary (for quick 1-click week jumping)
+  const activeWeekMap = new Map<
+    string,
+    { cardCount: number; inTransitCount: number }
+  >();
+  for (const c of allVisibleCards) {
+    if (!c.deliveryDate) continue;
+    const monday = getMondayOfWeekIso(c.deliveryDate);
+    const curr = activeWeekMap.get(monday) || {
+      cardCount: 0,
+      inTransitCount: 0,
+    };
+    curr.cardCount += 1;
+    if (c.groupType === 'MFX') curr.inTransitCount += 1;
+    activeWeekMap.set(monday, curr);
+  }
+
+  const todayMondayIso = getMondayOfWeekIso(todayIso);
+  const activeWeeksSummary = Array.from(activeWeekMap.entries())
+    .map(([mIso, stats]) => ({
+      weekStartIso: mIso,
+      weekEndIso: addDaysToIsoDate(mIso, 6),
+      label: formatWeekRangeLabel(mIso, lang),
+      cardCount: stats.cardCount,
+      inTransitCount: stats.inTransitCount,
+    }))
+    .sort((a, b) => {
+      const distA = Math.abs(daysBetween(todayMondayIso, a.weekStartIso));
+      const distB = Math.abs(daysBetween(todayMondayIso, b.weekStartIso));
+      if (distA !== distB) return distA - distB;
+      return b.weekStartIso.localeCompare(a.weekStartIso);
+    });
+
+  // Step 6: Compute Weekly KPIs
+  const weekUnitTotals = new Map<string, number>();
+  let totalIncomingQtyThisWeekRaw = 0;
+  let totalLineItemsThisWeek = 0;
+  let inTransitMfxThisWeek = 0;
+  let clearedReadyThisWeek = 0;
+  let openPoDueThisWeek = 0;
+
+  for (const c of weekCards) {
+    totalLineItemsThisWeek += c.totalItemsCount;
+    if (c.groupType === 'MFX') {
+      inTransitMfxThisWeek += 1;
+    } else {
+      openPoDueThisWeek += 1;
+    }
+    if (c.tone === 'emerald') {
+      clearedReadyThisWeek += 1;
+    }
+    for (const u of c.qtyBreakdownByUnit) {
+      weekUnitTotals.set(u.unit, (weekUnitTotals.get(u.unit) || 0) + u.qty);
+      totalIncomingQtyThisWeekRaw += u.qty;
+    }
+  }
+
+  const weekQtyBreakdown = Array.from(weekUnitTotals.entries())
+    .map(([unit, qty]) => ({ unit, qty: Math.round(qty * 100) / 100 }))
+    .sort((a, b) => b.qty - a.qty);
+
+  const overdueBacklogItemsCount = overdueBacklogCards.reduce(
+    (s, c) => s + c.totalItemsCount,
+    0
+  );
+
+  return {
+    weekStartIso,
+    weekEndIso,
+    weekRangeLabel: formatWeekRangeLabel(weekStartIso, lang),
+    referenceTodayIso: todayIso,
+    days,
+    weekCards,
+    overdueBacklogCards,
+    upcomingFutureCards,
+    allVisibleCards,
+    activeWeeksSummary,
+    kpis: {
+      totalDeliveriesThisWeek: weekCards.length,
+      totalLineItemsThisWeek,
+      totalIncomingQtyThisWeekFormatted:
+        weekQtyBreakdown.length > 0
+          ? formatQtyBreakdownSummary(weekQtyBreakdown)
+          : '0 UND',
+      totalIncomingQtyThisWeekRaw: Math.round(totalIncomingQtyThisWeekRaw * 100) / 100,
+      inTransitMfxThisWeek,
+      clearedReadyThisWeek,
+      openPoDueThisWeek,
+      overdueBacklogCount: overdueBacklogCards.length,
+      overdueBacklogItemsCount,
+    },
+  };
+}
+
+export interface MonthCalendarDayCell {
+  dateIso: string;
+  dayNumber: string;
+  isCurrentMonth: boolean;
+  isToday: boolean;
+  weekMondayIso: string;
+  cards: WeeklyDeliveryTaskCard[];
+}
+
+export function buildMonthCalendarGrid(
+  yearMonth: string, // 'YYYY-MM'
+  allCards: WeeklyDeliveryTaskCard[],
+  referenceTodayIso?: string
+): {
+  yearMonth: string;
+  weeks: MonthCalendarDayCell[][];
+  totalMonthCards: number;
+} {
+  const todayIso =
+    cleanValidIsoDate(referenceTodayIso) ||
+    new Date().toISOString().slice(0, 10);
+  const ymMatch = (yearMonth || '').match(/^(\d{4})-(\d{2})/);
+  const ym = ymMatch ? `${ymMatch[1]}-${ymMatch[2]}` : todayIso.slice(0, 7);
+  const firstDayIso = `${ym}-01`;
+  const [yNum, mNum] = ym.split('-').map(Number);
+  const lastDayDate = new Date(Date.UTC(yNum, mNum, 0));
+  const lastDayIso = lastDayDate.toISOString().slice(0, 10);
+
+  const gridStartMonday = getMondayOfWeekIso(firstDayIso);
+  const lastWeekMonday = getMondayOfWeekIso(lastDayIso);
+  const gridEndSunday = addDaysToIsoDate(lastWeekMonday, 6);
+
+  const cardsByDate = new Map<string, WeeklyDeliveryTaskCard[]>();
+  let totalMonthCards = 0;
+  for (const c of allCards) {
+    if (!c.deliveryDate) continue;
+    const list = cardsByDate.get(c.deliveryDate) || [];
+    list.push(c);
+    cardsByDate.set(c.deliveryDate, list);
+    if (c.deliveryDate.startsWith(ym)) {
+      totalMonthCards += 1;
+    }
+  }
+
+  const weeks: MonthCalendarDayCell[][] = [];
+  let cursorIso = gridStartMonday;
+  let guard = 0;
+
+  while (cursorIso <= gridEndSunday && guard < 8) {
+    const weekMondayIso = cursorIso;
+    const weekRow: MonthCalendarDayCell[] = [];
+    for (let d = 0; d < 7; d++) {
+      const cellIso = addDaysToIsoDate(weekMondayIso, d);
+      weekRow.push({
+        dateIso: cellIso,
+        dayNumber: cellIso.slice(8, 10),
+        isCurrentMonth: cellIso.startsWith(ym),
+        isToday: cellIso === todayIso,
+        weekMondayIso,
+        cards: cardsByDate.get(cellIso) || [],
+      });
+    }
+    weeks.push(weekRow);
+    cursorIso = addDaysToIsoDate(weekMondayIso, 7);
+    guard += 1;
+  }
+
+  return {
+    yearMonth: ym,
+    weeks,
+    totalMonthCards,
+  };
+}
+
 
 

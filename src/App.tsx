@@ -3,6 +3,7 @@ import {
   Activity,
   BarChart3,
   Calendar,
+  CalendarDays,
   ChevronLeft,
   ChevronRight,
   CloudCheck,
@@ -49,6 +50,7 @@ import {
   buildNumerarioAnalysis,
   buildShipmentProcesses,
   buildShipmentWorthinessAnalysis,
+  buildWeeklyDeliverySchedule,
   detectSimilarMaterials,
   extractAvailableYears,
   filterFupItems,
@@ -56,6 +58,7 @@ import {
 import { ExecutivePanel } from './components/ExecutivePanel';
 import { ShipmentsWorkbench } from './components/ShipmentsWorkbench';
 import { OrderStatusMatrix } from './components/OrderStatusMatrix';
+import { WeeklyDeliverySchedule } from './components/WeeklyDeliverySchedule';
 import { DrawbackControlPanel } from './components/DrawbackControlPanel';
 import { PaymentsCashFlow } from './components/PaymentsCashFlow';
 import { PartnerSwotCenter } from './components/PartnerSwotCenter';
@@ -91,6 +94,7 @@ type TabId =
   | 'comexCharts'
   | 'shipments'
   | 'matrix'
+  | 'weeklyDelivery'
   | 'drawback'
   | 'pqr'
   | 'kraljic'
@@ -660,6 +664,13 @@ export default function App() {
     return res.summary.notWorthItCount + res.summary.reviewCount;
   }, [processes, filteredItems, rawItems]);
 
+  const weeklyDeliveryPendingCardsCount = useMemo(() => {
+    const res = buildWeeklyDeliverySchedule(filteredItems, processes, {
+      hideReceivedMigo: true,
+    });
+    return res.allVisibleCards.length;
+  }, [filteredItems, processes]);
+
   const navItems: Array<{
     id: TabId;
     section: 'overview' | 'operations' | 'intelligence';
@@ -693,6 +704,13 @@ export default function App() {
       section: 'operations',
       label: tr.nav.matrix,
       icon: Grid3x3,
+    },
+    {
+      id: 'weeklyDelivery',
+      section: 'operations',
+      label: tr.nav.weeklyDelivery,
+      icon: CalendarDays,
+      badge: weeklyDeliveryPendingCardsCount,
     },
     {
       id: 'drawback',
@@ -1312,6 +1330,17 @@ export default function App() {
               overrides={shipmentOverrides}
               qtdAcOverrides={qtdAcOverrides}
               onUpdateQtdAc={handleUpdateQtdAc}
+            />
+          )}
+
+          {activeTab === 'weeklyDelivery' && (
+            <WeeklyDeliverySchedule
+              items={filteredItems}
+              processes={processes}
+              onSelectProcess={(ref) => {
+                setSelectedProcessRef(ref);
+                setActiveTab('shipments');
+              }}
             />
           )}
 

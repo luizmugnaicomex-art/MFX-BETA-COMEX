@@ -17,11 +17,13 @@ import {
   buildDrawbackAnalytics,
   buildFinancialCashFlowReport,
   buildMaterialAnalytics,
+  buildMonthCalendarGrid,
   buildNumerarioAnalysis,
   buildOrderStatusMatrix,
   buildPartnerScorecards,
   buildShipmentProcesses,
   buildShipmentWorthinessAnalysis,
+  buildWeeklyDeliverySchedule,
   calculateBrazilianImportTaxes,
   cleanClearingDoc,
   computeDirectorChartMetrics,
@@ -30,17 +32,21 @@ import {
   extractAvailableYears,
   filterFupItems,
   formatPaymentMonthLabel,
+  formatWeekRangeLabel,
   getMatrixItemPendingQty,
+  getMondayOfWeekIso,
   inferShipmentStatus,
   isDeletedMatrixItem,
   isItemOrOrderReceived,
   parseContainerCounts,
   parseZtermDays,
+  resolveFupItemDeliveryDate,
   resolveItemFilterDate,
 } from './comexEngine';
 import {
   buildFinancialDepartmentWorkbookSheets,
   buildOrderStatusMatrixAoa,
+  buildWeeklyDeliveryScheduleSheets,
 } from './exportReports';
 import type { ComexFilters } from '../types/comex';
 import { INITIAL_MFX_SEED_DATA } from '../data/mfxSeedData';
@@ -1609,6 +1615,103 @@ test('buildFinancialCashFlowReport & buildFinancialDepartmentWorkbookSheets sepa
   assert.equal(sheets.posAbertosEmbarcadosRows.length, report.ledger.length);
   assert.equal(sheets.custosEmbarquesRows.length, processes.length);
 });
+
+test('Module 6 Weekly Delivery Schedule resolves priority delivery dates, groups cards by MFX/PO, filters MIGO OK, and supports rescheduling', () => {
+  // 1. Monday anchor & week range label
+  assert.equal(getMondayOfWeekIso('2026-12-02'), '2026-11-30');
+  assert.equal(getMondayOfWeekIso('2026-12-06'), '2026-11-30');
+  assert.equal(formatWeekRangeLabel('2026-11-30', 'pt-BR'), '30/Nov — 06/Dez/2026');
+
+  const active = filterFupItems(INITIAL_MFX_SEED_DATA, BASE_FILTERS);
+  const processes = buildShipmentProcesses(active, {});
+
+  // 2. Test on week 2026-12-14 -> 2026-12-20 where PO 6000000015 (2026-12-18) and PO 4500001146 (2026-12-20) are scheduled
+  const decWeek = buildWeeklyDeliverySchedule(active, processes, {
+    selectedWeekStartIso: '2026-12-14',
+    referenceTodayIso: '2026-12-02',
+    hideReceivedMigo: true,
+  });
+
+  assert.equal(decWeek.weekStartIso, '2026-12-14');
+  assert.equal(decWeek.weekEndIso, '2026-12-20');
+  assert.equal(decWeek.days.length, 7);
+  assert.equal(decWeek.kpis.totalDeliveriesThisWeek, 2);
+
+  // Friday 2026-12-18 has TUBIFLEX SPA PO 6000000015 (1.200 M open balance)
+  const fridayCol = decWeek.days.find((d) => d.dateIso === '2026-12-18');
+  assert.ok(fridayCol);
+  assert.equal(fridayCol.cards.length, 1);
+  assert.equal(fridayCol.cards[0].supplierName, 'TUBIFLEX SPA');
+  assert.equal(fridayCol.cards[0].primaryPo, '6000000015');
+  assert.equal(fridayCol.cards[0].totalIncomingQtyPrimary, 1200);
+  assert.equal(fridayCol.cards[0].dateSource, 'DATA_ENTREGA_PREVISTA');
+
+  // Received MIGO item (MFX-00002/25, PO 4500001082, STATUS_MIGO = RECEBIDO) is excluded when hideReceivedMigo = true
+  assert.equal(
+    decWeek.allVisibleCards.some((c) => c.processRef === 'MFX-00002/25'),
+    false
+  );
+
+  // When hideReceivedMigo = false, MFX-00002/25 appears with DATA_ENTREGA_MFX = 2025-11-28 and progressStep = 4
+  const withMigo = buildWeeklyDeliverySchedule(active, processes, {
+    selectedWeekStartIso: '2025-11-24',
+    referenceTodayIso: '2026-12-02',
+    hideReceivedMigo: false,
+  });
+  const mfx02Card = withMigo.weekCards.find((c) => c.processRef === 'MFX-00002/25');
+  assert.ok(mfx02Card);
+  assert.equal(mfx02Card.deliveryDate, '2025-11-28');
+  assert.equal(mfx02Card.dateSource, 'DATA_ENTREGA_MFX');
+  assert.equal(mfx02Card.progressStep, 4);
+  assert.equal(mfx02Card.tone, 'emerald');
+
+  // 3. Overdue Backlog & Reschedule Override ("Move to This Week")
+  const currWeek = buildWeeklyDeliverySchedule(active, processes, {
+    selectedWeekStartIso: '2026-11-30',
+    referenceTodayIso: '2026-12-02',
+    hideReceivedMigo: true,
+  });
+  assert.ok(currWeek.overdueBacklogCards.length >= 3);
+  const delayedBeaver = currWeek.overdueBacklogCards.find(
+    (c) => c.processRef === 'MFX-00003/25'
+  );
+  assert.ok(delayedBeaver);
+  assert.equal(delayedBeaver.supplierName, 'BEAVER MANUFACTURING COMPANY');
+
+  // Reschedule MFX-00003/25 into Today (2026-12-02, Wednesday)
+  const rescheduledWeek = buildWeeklyDeliverySchedule(active, processes, {
+    selectedWeekStartIso: '2026-11-30',
+    referenceTodayIso: '2026-12-02',
+    hideReceivedMigo: true,
+    overrides: {
+      [delayedBeaver.cardId]: {
+        customDate: '2026-12-02',
+      },
+    },
+  });
+  assert.equal(rescheduledWeek.kpis.totalDeliveriesThisWeek, 1);
+  const wedCol = rescheduledWeek.days.find((d) => d.dateIso === '2026-12-02');
+  assert.ok(wedCol);
+  assert.equal(wedCol.isToday, true);
+  assert.equal(wedCol.cards.length, 1);
+  assert.equal(wedCol.cards[0].processRef, 'MFX-00003/25');
+  assert.equal(wedCol.cards[0].hasManualOverride, true);
+  assert.equal(wedCol.cards[0].dateSource, 'OVERRIDE_MANUAL');
+
+  // 4. Verify Month Calendar Grid & Excel Workbook Sheets
+  const monthGrid = buildMonthCalendarGrid(
+    '2026-12',
+    rescheduledWeek.allVisibleCards,
+    '2026-12-02'
+  );
+  assert.equal(monthGrid.yearMonth, '2026-12');
+  assert.equal(monthGrid.totalMonthCards, 3); // 1 rescheduled on Dec 02 + 2 scheduled on Dec 18 & Dec 20
+
+  const exportSheets = buildWeeklyDeliveryScheduleSheets(rescheduledWeek);
+  assert.equal(exportSheets.weekCardsRows.length, 1);
+  assert.equal(exportSheets.warehouseItemsRows.length, 1);
+});
+
 
 
 

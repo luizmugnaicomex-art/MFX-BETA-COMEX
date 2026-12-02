@@ -14,6 +14,7 @@ import type {
   ShipmentWorthinessAnalysisResult,
   SimilarMaterialGroup,
   SwotData,
+  WeeklyDeliveryScheduleResult,
 } from '../types/comex';
 import { formatCurrency, formatDateBr } from './sapParser';
 import { RAW_SEED_RECORDS_FOR_TEMPLATE } from '../data/mfxSeedData';
@@ -894,4 +895,211 @@ export function exportFinancialDepartmentWorkbook(
 
   XLSX.writeFile(wb, 'MFX_Relatorio_Financeiro_Fluxo_Caixa_Comex.xlsx');
 }
+
+export function buildWeeklyDeliveryScheduleSheets(
+  schedule: WeeklyDeliveryScheduleResult
+): {
+  weekCardsRows: Array<Record<string, unknown>>;
+  warehouseItemsRows: Array<Record<string, unknown>>;
+  overdueBacklogRows: Array<Record<string, unknown>>;
+} {
+  const dayByIso = new Map(schedule.days.map((d) => [d.dateIso, d]));
+
+  const weekCardsRows = schedule.weekCards.map((c) => {
+    const dayCol = dayByIso.get(c.deliveryDate);
+    return {
+      'Semana': schedule.weekRangeLabel,
+      'Dia da Semana': dayCol ? `${dayCol.dayShortLabel} (${dayCol.dayMonthBr})` : '-',
+      'Data Programada': formatDateBr(c.deliveryDate),
+      'Base / Fonte da Data': c.dateSourceLabel,
+      'Tipo': c.groupType === 'MFX' ? 'Embarque MFX' : 'PO Aberto',
+      'Referência Principal': c.primaryRef,
+      'Processo MFX': c.processRef || '-',
+      'Pedidos (POs)': c.poList.join(', '),
+      'Fornecedor (NOME_FORNECEDOR)': c.supplierName,
+      'Elemento PEP': c.elementoPep,
+      'Projeto (PEP)': c.pepDisplayLabel,
+      'NCM Principal': c.primaryNcm,
+      'Qtd Programada': c.formattedQtySummary,
+      'Material Principal': c.primaryMaterialDesc,
+      'Qtd Itens': c.totalItemsCount,
+      'Etapa (1 a 4)': c.progressStageLabel,
+      'Classificação': c.toneLabel,
+      'Ato Concessório (AC)': c.atoConcessorio || 'SEM AC',
+      'BL / AWB': c.blAwb,
+      'DI': c.diNumber,
+      'Canal': c.canal || '-',
+      'Terminal': c.terminal,
+      'Despachante': c.broker,
+      'Transportadora': c.transportadora,
+    };
+  });
+
+  const warehouseItemsRows: Array<Record<string, unknown>> = [];
+  for (const c of schedule.weekCards) {
+    const dayCol = dayByIso.get(c.deliveryDate);
+    for (const li of c.lineItems) {
+      warehouseItemsRows.push({
+        'Planta Destino': 'Planta 0003 (Recebimento MFX)',
+        'Dia / Data': dayCol
+          ? `${dayCol.dayShortLabel} ${formatDateBr(c.deliveryDate)}`
+          : formatDateBr(c.deliveryDate),
+        'Ref MFX / PO': c.primaryRef,
+        'PO (PEDIDO)': li.poNumber,
+        'Item PO': li.itemNumber,
+        'Fornecedor': c.supplierName,
+        'Elemento PEP': li.elementoPep,
+        'Projeto (PEP)': li.pepDisplayLabel,
+        'Código Material': li.materialCode,
+        'Descrição Material': li.materialDesc,
+        'NCM': li.ncm,
+        'Qtd Pedida': li.orderedQty,
+        'Qtd Já Recebida': li.receivedQty,
+        'Qtd A Receber': li.openOrIncomingQty,
+        'Unidade': li.unit,
+        'Status MIGO': li.statusMigo,
+        'Ato Concessório': li.atoConcessorio || c.atoConcessorio || 'SEM AC',
+        'Terminal': c.terminal,
+        'Despachante': c.broker,
+        'Etapa': c.progressStageLabel,
+      });
+    }
+  }
+
+  const overdueBacklogRows = schedule.overdueBacklogCards.map((c) => ({
+    'Data Prevista Original': formatDateBr(c.deliveryDate),
+    'Fonte da Data': c.dateSourceLabel,
+    'Ref MFX / PO': c.primaryRef,
+    'Processo MFX': c.processRef || '-',
+    'Pedidos (POs)': c.poList.join(', '),
+    'Fornecedor (NOME_FORNECEDOR)': c.supplierName,
+    'Elemento PEP': c.elementoPep,
+    'Projeto (PEP)': c.pepDisplayLabel,
+    'NCM': c.primaryNcm,
+    'Qtd Pendente': c.formattedQtySummary,
+    'Material Principal': c.primaryMaterialDesc,
+    'Dias Atraso SAP': c.maxDelayDays,
+    'Etapa Atual': c.progressStageLabel,
+    'Terminal': c.terminal,
+    'Despachante': c.broker,
+  }));
+
+  return {
+    weekCardsRows,
+    warehouseItemsRows,
+    overdueBacklogRows,
+  };
+}
+
+export function exportWeeklyDeliveryScheduleWorkbook(
+  schedule: WeeklyDeliveryScheduleResult
+): void {
+  const { weekCardsRows, warehouseItemsRows, overdueBacklogRows } =
+    buildWeeklyDeliveryScheduleSheets(schedule);
+
+  const wb = XLSX.utils.book_new();
+  const wsWeek = XLSX.utils.json_to_sheet(
+    weekCardsRows.length > 0
+      ? weekCardsRows
+      : [{ Aviso: `Nenhuma entrega programada para a semana ${schedule.weekRangeLabel}.` }]
+  );
+  const wsItems = XLSX.utils.json_to_sheet(
+    warehouseItemsRows.length > 0
+      ? warehouseItemsRows
+      : [{ Aviso: `Nenhum item de recebimento Planta 0003 na semana ${schedule.weekRangeLabel}.` }]
+  );
+  const wsBacklog = XLSX.utils.json_to_sheet(
+    overdueBacklogRows.length > 0
+      ? overdueBacklogRows
+      : [{ Aviso: 'Nenhum pedido atrasado aguardando reagendamento.' }]
+  );
+
+  XLSX.utils.book_append_sheet(wb, wsWeek, 'Cronograma_Semanal');
+  XLSX.utils.book_append_sheet(wb, wsItems, 'Recebimento_Planta_0003');
+  XLSX.utils.book_append_sheet(wb, wsBacklog, 'Backlog_Reagendamento');
+
+  XLSX.writeFile(
+    wb,
+    `MFX_Programacao_Semanal_Entregas_${schedule.weekStartIso}.xlsx`
+  );
+}
+
+export function exportWeeklyDeliverySchedulePdf(
+  schedule: WeeklyDeliveryScheduleResult
+): void {
+  const doc = new jsPDF({ orientation: 'landscape', unit: 'pt', format: 'a4' });
+  const dayByIso = new Map(schedule.days.map((d) => [d.dateIso, d]));
+
+  doc.setFontSize(14);
+  doc.setTextColor(15, 23, 42);
+  doc.text(
+    `MFX DO BRASIL - PROGRAMAÇÃO SEMANAL DE ENTREGAS (PLANTA 0003)`,
+    40,
+    36
+  );
+
+  doc.setFontSize(10);
+  doc.setTextColor(71, 85, 105);
+  doc.text(
+    `Semana: ${schedule.weekRangeLabel}  |  Entregas na Semana: ${schedule.kpis.totalDeliveriesThisWeek}  |  Qtd Total: ${schedule.kpis.totalIncomingQtyThisWeekFormatted}  |  Embarques MFX: ${schedule.kpis.inTransitMfxThisWeek}  |  Backlog Atrasados: ${schedule.kpis.overdueBacklogCount}`,
+    40,
+    54
+  );
+
+  const tableBody =
+    schedule.weekCards.length > 0
+      ? schedule.weekCards.map((c) => {
+          const dayCol = dayByIso.get(c.deliveryDate);
+          return [
+            dayCol ? `${dayCol.dayShortLabel} ${dayCol.dayMonthBr}` : formatDateBr(c.deliveryDate),
+            c.primaryRef,
+            c.supplierName,
+            c.poList.join(', '),
+            c.pepDisplayLabel,
+            c.primaryNcm,
+            c.formattedQtySummary,
+            c.primaryMaterialDesc.slice(0, 42),
+            c.terminal,
+            c.progressStageLabel,
+          ];
+        })
+      : [
+          [
+            '-',
+            '-',
+            `Sem entregas agendadas na semana ${schedule.weekRangeLabel}`,
+            '-',
+            '-',
+            '-',
+            '-',
+            '-',
+            '-',
+            '-',
+          ],
+        ];
+
+  autoTable(doc, {
+    startY: 68,
+    head: [
+      [
+        'Dia/Data',
+        'Ref MFX / PO',
+        'Fornecedor',
+        'PO(s)',
+        'Projeto (ELEMENTO PEP)',
+        'NCM',
+        'Quantidade',
+        'Material Principal',
+        'Terminal',
+        'Etapa / Status (1-4)',
+      ],
+    ],
+    body: tableBody,
+    styles: { fontSize: 8, cellPadding: 4 },
+    headStyles: { fillColor: [8, 145, 178], textColor: 255, fontStyle: 'bold' },
+  });
+
+  doc.save(`MFX_Programacao_Semanal_Planta0003_${schedule.weekStartIso}.pdf`);
+}
+
 
