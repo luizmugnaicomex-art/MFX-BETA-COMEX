@@ -294,10 +294,7 @@ export default function App() {
     (async () => {
       setCloudSyncStatus('syncing');
       try {
-        const [cloudState, cloudFup] = await Promise.all([
-          loadWorkspaceStateFromCloud(),
-          loadUploadedFupRowsFromCloud(),
-        ]);
+        const cloudState = await loadWorkspaceStateFromCloud();
         if (cancelled) return;
 
         if (cloudState) {
@@ -313,15 +310,27 @@ export default function App() {
           setLastSyncedAtIso(cloudState.updatedAtIso || null);
         }
 
-        if (cloudFup && cloudFup.rows.length > 0) {
-          const sanitizedRows = sanitizeHydratedFupRows(cloudFup.rows);
-          setRawItems(sanitizedRows);
-          setUploadedSourceLabel(cloudFup.sourceLabel);
-          try {
-            localStorage.setItem(LS_FUP_ROWS_KEY, JSON.stringify(sanitizedRows));
-            localStorage.setItem(LS_FUP_LABEL_KEY, JSON.stringify(cloudFup.sourceLabel));
-          } catch {
-            // Ignore browser storage quota limits
+        // Only query multi-batch FUP rows from Firestore when localStorage cache is empty or differs from cloud label
+        const localCachedRows = readStorage<FupItemRow[] | null>(LS_FUP_ROWS_KEY, null);
+        const localCachedLabel = readStorage<string | null>(LS_FUP_LABEL_KEY, null);
+        const hasValidLocalCache =
+          Array.isArray(localCachedRows) &&
+          localCachedRows.length > 0 &&
+          (!cloudState?.uploadedSourceLabel || localCachedLabel === cloudState.uploadedSourceLabel);
+
+        if (!hasValidLocalCache && cloudState?.uploadedSourceLabel) {
+          const cloudFup = await loadUploadedFupRowsFromCloud();
+          if (cancelled) return;
+          if (cloudFup && cloudFup.rows.length > 0) {
+            const sanitizedRows = sanitizeHydratedFupRows(cloudFup.rows);
+            setRawItems(sanitizedRows);
+            setUploadedSourceLabel(cloudFup.sourceLabel);
+            try {
+              localStorage.setItem(LS_FUP_ROWS_KEY, JSON.stringify(sanitizedRows));
+              localStorage.setItem(LS_FUP_LABEL_KEY, JSON.stringify(cloudFup.sourceLabel));
+            } catch {
+              // Ignore browser storage quota limits
+            }
           }
         }
 

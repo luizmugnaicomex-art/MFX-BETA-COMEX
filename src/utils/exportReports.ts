@@ -206,8 +206,18 @@ export function exportOrderStatusMatrix(
   const aoa = buildOrderStatusMatrixAoa(matrix, qtdAcOverrides);
   const ws = XLSX.utils.aoa_to_sheet(aoa);
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, 'Status dos Pedidos');
-  XLSX.writeFile(wb, '01_Relatorio_de_Status_dos_Pedidos_MFX.xlsx');
+  const isPendingOnly = Boolean(matrix.pendingOnly);
+  XLSX.utils.book_append_sheet(
+    wb,
+    ws,
+    isPendingOnly ? 'Status Pendentes (Sem MIGO)' : 'Status dos Pedidos'
+  );
+  XLSX.writeFile(
+    wb,
+    isPendingOnly
+      ? '01_Relatorio_de_Status_dos_Pedidos_PENDENTES_MFX.xlsx'
+      : '01_Relatorio_de_Status_dos_Pedidos_MFX.xlsx'
+  );
 }
 
 export function exportCashFlowExcel(entries: CashFlowEntry[]): void {

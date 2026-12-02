@@ -60,6 +60,15 @@ export interface FirestoreErrorInfo {
   };
 }
 
+export function isFirestoreQuotaError(error: unknown): boolean {
+  const msg = error instanceof Error ? error.message : String(error);
+  return (
+    msg.includes('Quota exceeded') ||
+    msg.includes('Quota limit exceeded') ||
+    msg.includes('resource-exhausted')
+  );
+}
+
 export function handleFirestoreError(
   error: unknown,
   operationType: OperationType,
@@ -83,7 +92,7 @@ export function handleFirestoreError(
     operationType,
     path,
   };
-  if (!errMsg.includes('Quota exceeded') && !errMsg.includes('resource-exhausted')) {
+  if (!isFirestoreQuotaError(error)) {
     console.error('Firestore Error: ', JSON.stringify(errInfo));
   }
   throw new Error(JSON.stringify(errInfo));
@@ -119,6 +128,12 @@ export interface ComexWorkspaceCloudState {
 
 function stripUndefinedDeep<T>(obj: T): T {
   return JSON.parse(JSON.stringify(obj ?? {})) as T;
+}
+
+function compactFupRowForFirestore(row: FupItemRow): Omit<FupItemRow, 'rawJsonStrings'> {
+  const { rawJsonStrings: _rawJsonStrings, ...rest } = row;
+  void _rawJsonStrings;
+  return stripUndefinedDeep(rest);
 }
 
 export async function saveWorkspaceStateToCloud(
@@ -186,7 +201,9 @@ export function subscribeWorkspaceState(
   );
 }
 
-const FUP_CHUNK_SIZE = 100;
+const FUP_CHUNK_SIZE = 35;
+const MAX_FUP_BATCHES = 500;
+const LS_FUP_BATCH_COUNT_KEY = 'mfx_comex_fup_batch_count_v1';
 
 export async function saveUploadedFupRowsToCloud(
   rows: FupItemRow[],
@@ -195,25 +212,18 @@ export async function saveUploadedFupRowsToCloud(
   const safeLabel = (sourceLabel || 'FUP COMEX.xlsx').slice(0, 200);
   const updatedAtIso = new Date().toISOString().slice(0, 30);
 
-  // Split into bounded chunks of <= 100 rows (strictly <= 150 blueprint limit)
-  const chunks: FupItemRow[][] = [];
+  // Split into compact bounded chunks of <= 35 rows (strictly <= 150 blueprint limit and < 100KB per doc)
+  const chunks: Array<Array<Omit<FupItemRow, 'rawJsonStrings'>>> = [];
   for (let i = 0; i < rows.length; i += FUP_CHUNK_SIZE) {
-    chunks.push(rows.slice(i, i + FUP_CHUNK_SIZE));
+    chunks.push(rows.slice(i, i + FUP_CHUNK_SIZE).map(compactFupRowForFirestore));
   }
-  const totalBatches = Math.min(100, Math.max(1, chunks.length));
+  const totalBatches = Math.min(MAX_FUP_BATCHES, Math.max(1, chunks.length));
 
-  // Clear any older batches first
+  let prevBatchCount = 0;
   try {
-    const q = query(
-      collection(db, FUP_BATCHES_PATH),
-      where('workspaceId', '==', WORKSPACE_ID)
-    );
-    const existingSnap = await getDocs(q);
-    for (const d of existingSnap.docs) {
-      await deleteDoc(doc(db, FUP_BATCHES_PATH, d.id));
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.DELETE, FUP_BATCHES_PATH);
+    prevBatchCount = Number(localStorage.getItem(LS_FUP_BATCH_COUNT_KEY) || '0') || 0;
+  } catch {
+    prevBatchCount = 0;
   }
 
   for (let idx = 0; idx < totalBatches; idx++) {
@@ -224,7 +234,7 @@ export async function saveUploadedFupRowsToCloud(
       batchIndex: idx,
       totalBatches,
       sourceLabel: safeLabel,
-      rows: stripUndefinedDeep(chunks[idx] || []),
+      rows: chunks[idx] || [],
       updatedAtIso,
     };
     try {
@@ -232,6 +242,23 @@ export async function saveUploadedFupRowsToCloud(
     } catch (error) {
       handleFirestoreError(error, OperationType.WRITE, `${FUP_BATCHES_PATH}/${batchId}`);
     }
+  }
+
+  // Delete any stale trailing batches directly by ID without performing a collection read query
+  if (prevBatchCount > totalBatches) {
+    for (let idx = totalBatches; idx < Math.min(MAX_FUP_BATCHES, prevBatchCount); idx++) {
+      try {
+        await deleteDoc(doc(db, FUP_BATCHES_PATH, `batch_${idx}`));
+      } catch {
+        // Ignore non-existent trailing batch delete failure
+      }
+    }
+  }
+
+  try {
+    localStorage.setItem(LS_FUP_BATCH_COUNT_KEY, String(totalBatches));
+  } catch {
+    // Ignore storage error
   }
 }
 
@@ -252,17 +279,29 @@ export async function loadUploadedFupRowsFromCloud(): Promise<{
         (d) =>
           d.data() as {
             batchIndex: number;
+            totalBatches?: number;
             sourceLabel: string;
             rows: FupItemRow[];
           }
       )
       .sort((a, b) => a.batchIndex - b.batchIndex);
 
-    const rows = batches.flatMap((b) => b.rows || []);
+    const declaredTotal = batches[0]?.totalBatches;
+    const validBatches =
+      typeof declaredTotal === 'number' && declaredTotal > 0
+        ? batches.filter((b) => b.batchIndex < declaredTotal)
+        : batches;
+
+    const rows = validBatches.flatMap((b) => b.rows || []);
     if (rows.length === 0) return null;
+    try {
+      localStorage.setItem(LS_FUP_BATCH_COUNT_KEY, String(validBatches.length));
+    } catch {
+      // Ignore storage error
+    }
     return {
       rows,
-      sourceLabel: batches[0].sourceLabel || 'FUP COMEX.xlsx',
+      sourceLabel: validBatches[0].sourceLabel || 'FUP COMEX.xlsx',
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.LIST, FUP_BATCHES_PATH);

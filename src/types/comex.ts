@@ -382,6 +382,9 @@ export interface MatrixColumnMeta {
   etd: string;
   eta: string;
   etaIso: string;
+  isMigoReceived?: boolean;
+  totalPendingQty?: number;
+  totalFullQty?: number;
 }
 
 export interface MatrixMaterialRow {
@@ -403,6 +406,7 @@ export interface MatrixMaterialRow {
   elementoPep: string;
   elementoPepCode: string;
   quantities: Record<string, number>;
+  receivedCells?: Record<string, boolean>;
   qtdAcDefault: number;
   acNumber: string;
 }
@@ -418,6 +422,13 @@ export interface MatrixProjectSection {
 export interface OrderStatusMatrixData {
   columns: MatrixColumnMeta[];
   sections: MatrixProjectSection[];
+  pendingOnly?: boolean;
+  totalAllColumnCount?: number;
+  pendingColumnCount?: number;
+  hiddenReceivedColumnCount?: number;
+  totalMaterialCount?: number;
+  hiddenReceivedMaterialCount?: number;
+  hiddenReceivedItemCount?: number;
 }
 
 export interface CashFlowEntry {

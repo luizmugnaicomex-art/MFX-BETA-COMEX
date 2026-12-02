@@ -102,10 +102,10 @@ service cloud.firestore {
         && data.workspaceId == workspaceId
         && data.batchIndex is int
         && data.batchIndex >= 0
-        && data.batchIndex < 100
+        && data.batchIndex < 500
         && data.totalBatches is int
         && data.totalBatches >= 1
-        && data.totalBatches <= 100
+        && data.totalBatches <= 500
         && data.sourceLabel is string
         && data.sourceLabel.size() >= 1
         && data.sourceLabel.size() <= 200
@@ -160,8 +160,7 @@ service cloud.firestore {
         allow create: if isValidId(workspaceId)
           && workspaceId == 'mfx_default'
           && isValidId(batchId)
-          && isValidComexFupBatch(incoming(), workspaceId, batchId)
-          && exists(/databases/$(database)/documents/comex_workspaces/$(workspaceId));
+          && isValidComexFupBatch(incoming(), workspaceId, batchId);
         allow update: if isValidId(workspaceId)
           && workspaceId == 'mfx_default'
           && isValidId(batchId)
@@ -174,12 +173,10 @@ service cloud.firestore {
             'sourceLabel',
             'rows',
             'updatedAtIso'
-          ])
-          && exists(/databases/$(database)/documents/comex_workspaces/$(workspaceId));
+          ]);
         allow delete: if isValidId(workspaceId)
           && workspaceId == 'mfx_default'
-          && isValidId(batchId)
-          && exists(/databases/$(database)/documents/comex_workspaces/$(workspaceId));
+          && isValidId(batchId);
       }
     }
   }

@@ -121,7 +121,7 @@ export function evaluateBatchWrite(
     typeof payload.batchIndex !== 'number' ||
     !Number.isInteger(payload.batchIndex) ||
     payload.batchIndex < 0 ||
-    payload.batchIndex >= 100
+    payload.batchIndex >= 500
   ) {
     return false;
   }
@@ -129,7 +129,7 @@ export function evaluateBatchWrite(
     typeof payload.totalBatches !== 'number' ||
     !Number.isInteger(payload.totalBatches) ||
     payload.totalBatches < 1 ||
-    payload.totalBatches > 100
+    payload.totalBatches > 500
   ) {
     return false;
   }

@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Download } from 'lucide-react';
+import { CheckCircle2, Download, Filter, Layers } from 'lucide-react';
 import type { AuditReceiptStatus, FupItemRow, ShipmentOverrides } from '../types/comex';
 import { buildOrderStatusMatrix } from '../utils/comexEngine';
 import { formatCurrency, formatDateBr, formatNumber } from '../utils/sapParser';
@@ -24,10 +24,12 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
   const [localAuditFilter, setLocalAuditFilter] = useState<'' | AuditReceiptStatus>('');
   const [localMaterialSearch, setLocalMaterialSearch] = useState('');
   const [separateByEtaDate, setSeparateByEtaDate] = useState(false);
+  // DEFAULT ON: Somente Pendentes (Ocultar Recebidos MIGO)
+  const [pendingOnly, setPendingOnly] = useState(true);
 
   const matrix = useMemo(
-    () => buildOrderStatusMatrix(items, overrides, separateByEtaDate),
-    [items, overrides, separateByEtaDate]
+    () => buildOrderStatusMatrix(items, overrides, separateByEtaDate, pendingOnly),
+    [items, overrides, separateByEtaDate, pendingOnly]
   );
 
   const effectiveProjectFilter = useMemo(
@@ -38,7 +40,11 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
     [matrix.sections, localProjectFilter]
   );
 
-  const filteredSections = useMemo(() => {
+  const hasLocalFilter = Boolean(
+    effectiveProjectFilter || localAuditFilter || localMaterialSearch.trim()
+  );
+
+  const rawFilteredSections = useMemo(() => {
     const q = localMaterialSearch.trim().toLowerCase();
     return matrix.sections
       .filter((s) => !effectiveProjectFilter || s.sectionKey === effectiveProjectFilter)
@@ -62,6 +68,46 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
       .filter((s) => s.materials.length > 0);
   }, [matrix.sections, effectiveProjectFilter, localAuditFilter, localMaterialSearch]);
 
+  // Dynamic Column Pruning:
+  // When pendingOnly is ON (or when a local project/search filter is active), only keep columns with > 0 quantity across visible rows
+  const visibleColumns = useMemo(() => {
+    if (!pendingOnly && !hasLocalFilter) {
+      return matrix.columns;
+    }
+    return matrix.columns.filter((col) => {
+      if (pendingOnly && col.isMigoReceived) return false;
+      const colSum = rawFilteredSections.reduce(
+        (acc, sec) =>
+          acc + sec.materials.reduce((mAcc, m) => mAcc + (m.quantities[col.key] || 0), 0),
+        0
+      );
+      return colSum > 0;
+    });
+  }, [matrix.columns, rawFilteredSections, pendingOnly, hasLocalFilter]);
+
+  // Dynamic Row & Project Pruning:
+  // When pendingOnly is ON, hide any Material row or Project section with 0 pending quantity across visibleColumns
+  const filteredSections = useMemo(() => {
+    if (!pendingOnly) return rawFilteredSections;
+    const colKeys = visibleColumns.map((c) => c.key);
+    return rawFilteredSections
+      .map((sec) => ({
+        ...sec,
+        materials: sec.materials.filter((mat) => {
+          const rowSum = colKeys.reduce((s, k) => s + (mat.quantities[k] || 0), 0);
+          return mat.pendingQty > 0 && rowSum > 0;
+        }),
+      }))
+      .filter((sec) => sec.materials.length > 0);
+  }, [rawFilteredSections, visibleColumns, pendingOnly]);
+
+  const visibleMaterialCount = useMemo(
+    () => filteredSections.reduce((sum, s) => sum + s.materials.length, 0),
+    [filteredSections]
+  );
+
+  const hiddenReceivedCount = matrix.hiddenReceivedColumnCount ?? 0;
+
   const totalQtdAc = useMemo(() => {
     let sum = 0;
     for (const sec of filteredSections) {
@@ -74,9 +120,95 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
 
   return (
     <div className="space-y-4">
-      {/* Matrix Controls */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex flex-wrap items-center gap-3">
+      {/* Matrix Controls & Smart Pending-Only Toggle Toolbar */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl p-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Left: Live Matrix Counter Pill */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              className={`inline-flex items-center gap-2 px-3 py-1.5 rounded-xl text-xs font-mono font-semibold border transition-colors ${
+                pendingOnly
+                  ? 'bg-emerald-500/12 text-emerald-800 dark:bg-emerald-500/20 dark:text-emerald-200 border-emerald-500/35'
+                  : 'bg-slate-100 text-slate-800 dark:bg-slate-800 dark:text-slate-200 border-slate-300 dark:border-slate-700'
+              }`}
+            >
+              <span
+                className={`w-2 h-2 rounded-full ${
+                  pendingOnly ? 'bg-emerald-500 animate-pulse' : 'bg-cyan-500'
+                }`}
+              />
+              <span>
+                {pendingOnly
+                  ? `Exibindo ${visibleColumns.length} POs/BLs Pendentes • ${visibleMaterialCount} Materiais (${hiddenReceivedCount} Recebidos Ocultos)`
+                  : `Exibindo ${visibleColumns.length} POs/BLs (Visão Completa) • ${visibleMaterialCount} Materiais (${hiddenReceivedCount} MIGO OK)`}
+              </span>
+            </div>
+
+            <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
+              {tr.matrix.totalAllocatedQtdAc}{' '}
+              <strong className="text-slate-900 dark:text-white">{formatNumber(totalQtdAc, 0)}</strong>
+            </span>
+          </div>
+
+          {/* Right: Sleek High-Visibility Segmented Toggle Pill + Excel Export */}
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              role="group"
+              aria-label="Modo de exibição da Matriz de Pedidos (MIGO x ETA)"
+              className="inline-flex items-center p-1 rounded-xl bg-slate-100 dark:bg-slate-950 border border-slate-200/90 dark:border-slate-800"
+            >
+              <button
+                type="button"
+                aria-pressed={pendingOnly}
+                onClick={() => setPendingOnly(true)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  pendingOnly
+                    ? 'bg-gradient-to-r from-emerald-600 to-cyan-600 text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Filter className="w-3.5 h-3.5" />
+                <span>Somente Pendentes (Ocultar Recebidos MIGO)</span>
+              </button>
+
+              <button
+                type="button"
+                aria-pressed={!pendingOnly}
+                onClick={() => setPendingOnly(false)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition-all cursor-pointer ${
+                  !pendingOnly
+                    ? 'bg-slate-900 text-white dark:bg-white dark:text-slate-900 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Visão Completa (Incluir Recebidos / Anual)</span>
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={() =>
+                exportOrderStatusMatrix(
+                  {
+                    ...matrix,
+                    columns: visibleColumns,
+                    sections: filteredSections,
+                    pendingOnly,
+                  },
+                  qtdAcOverrides
+                )
+              }
+              className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              {tr.matrix.exportBtn}
+            </button>
+          </div>
+        </div>
+
+        {/* Bottom Filter Bar: PEP Project, SAP Audit Status, Material Search, Separate by ETA Date */}
+        <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-slate-100 dark:border-slate-800/80">
           <select
             aria-label={tr.matrix.filterProjectAria}
             value={effectiveProjectFilter}
@@ -126,28 +258,24 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
             />
             <span>{tr.matrix.separateByEtaDate}</span>
           </label>
-
-          <span className="text-xs font-mono tabular-nums text-slate-500 dark:text-slate-400">
-            {tr.matrix.totalAllocatedQtdAc}{' '}
-            <strong className="text-slate-900 dark:text-white">{formatNumber(totalQtdAc, 0)}</strong>
-          </span>
         </div>
-
-        <button
-          type="button"
-          onClick={() => exportOrderStatusMatrix({ ...matrix, sections: filteredSections }, qtdAcOverrides)}
-          className="inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-medium rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white transition-colors whitespace-nowrap shrink-0"
-        >
-          <Download className="w-3.5 h-3.5" />
-          {tr.matrix.exportBtn}
-        </button>
       </div>
 
       {/* Exact Metadata Header + Project Section Matrix */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         {filteredSections.length === 0 ? (
-          <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400">
-            {tr.matrix.emptyState}
+          <div className="p-8 text-center text-sm text-slate-500 dark:text-slate-400 space-y-2">
+            <div>{tr.matrix.emptyState}</div>
+            {pendingOnly && hiddenReceivedCount > 0 && (
+              <button
+                type="button"
+                onClick={() => setPendingOnly(false)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white dark:bg-white dark:text-slate-900 cursor-pointer"
+              >
+                <Layers className="w-3.5 h-3.5" />
+                <span>Ver Visão Completa ({hiddenReceivedCount} POs/BLs Recebidos via MIGO)</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="overflow-x-auto max-h-[680px]">
@@ -161,61 +289,77 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1.5 px-3 text-right font-semibold text-slate-600 dark:text-slate-300 border-x border-slate-200 dark:border-slate-800">
                     N#
                   </th>
-                  {matrix.columns.map((col) => (
-                    <th
-                      key={col.key}
-                      className="py-1.5 px-3 text-center font-mono border-r border-slate-200 dark:border-slate-800 min-w-[150px]"
-                    >
-                      {separateByEtaDate && (
-                        <div className="mb-1 px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-bold tracking-tight">
-                          ETA: {col.eta}
-                        </div>
-                      )}
-                      <div className="flex items-center justify-center gap-1.5">
-                        <span
-                          className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                            col.kind === 'BL'
-                              ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
-                              : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
-                          }`}
-                        >
-                          {col.kind}
-                        </span>
-                        <span className="text-slate-900 dark:text-white">{col.number}</span>
-                      </div>
-                      {col.kind === 'BL' && (
-                        <div className="mt-1 space-y-0.5 text-[10px] font-normal leading-tight text-slate-500 dark:text-slate-400">
-                          <div className="truncate max-w-[155px] mx-auto" title={`PO: ${col.poNumbers}`}>
-                            <span className="font-semibold text-slate-600 dark:text-slate-300">PO:</span>{' '}
-                            {col.poNumbers}
+                  {visibleColumns.map((col) => {
+                    const isHistoricalMigo = !pendingOnly && Boolean(col.isMigoReceived);
+                    return (
+                      <th
+                        key={col.key}
+                        className={`py-1.5 px-3 text-center font-mono border-r border-slate-200 dark:border-slate-800 min-w-[155px] ${
+                          isHistoricalMigo
+                            ? 'bg-emerald-500/8 dark:bg-emerald-950/30 opacity-85'
+                            : ''
+                        }`}
+                      >
+                        {separateByEtaDate && (
+                          <div className="mb-1 px-1.5 py-0.5 rounded bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 text-[10px] font-bold tracking-tight">
+                            ETA: {col.eta}
                           </div>
-                          <div className="truncate max-w-[155px] mx-auto" title={`BL/AWB: ${col.blAwb}`}>
-                            <span className="font-semibold text-cyan-700 dark:text-cyan-300">BL/AWB:</span>{' '}
-                            {col.blAwb}
-                          </div>
-                          <div
-                            className="truncate max-w-[155px] mx-auto"
-                            title={`${tr.matrix.nfDocnumRow}: ${
-                              col.nfDocnum !== '-' ? col.nfDocnum : tr.matrix.nfPending
+                        )}
+                        <div className="flex items-center justify-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                              col.kind === 'BL'
+                                ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300'
+                                : 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
                             }`}
                           >
-                            <span className="font-semibold text-slate-600 dark:text-slate-300">
-                              {tr.matrix.nfDocnumRow}:
-                            </span>{' '}
-                            {col.nfDocnum !== '-' ? (
-                              <span className="font-semibold text-emerald-700 dark:text-emerald-300">
-                                {col.nfDocnum}
-                              </span>
-                            ) : (
-                              <span className="text-amber-600 dark:text-amber-400">
-                                {tr.matrix.nfPending}
-                              </span>
-                            )}
-                          </div>
+                            {col.kind}
+                          </span>
+                          <span className="text-slate-900 dark:text-white">{col.number}</span>
+                          {isHistoricalMigo && (
+                            <span
+                              title="Pedido/Embarque 100% Recebido via SAP MIGO"
+                              className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[9.5px] font-bold bg-emerald-500/20 text-emerald-800 dark:bg-emerald-500/25 dark:text-emerald-200 border border-emerald-500/35"
+                            >
+                              <CheckCircle2 className="w-2.5 h-2.5" />
+                              <span>MIGO OK</span>
+                            </span>
+                          )}
                         </div>
-                      )}
-                    </th>
-                  ))}
+                        {col.kind === 'BL' && (
+                          <div className="mt-1 space-y-0.5 text-[10px] font-normal leading-tight text-slate-500 dark:text-slate-400">
+                            <div className="truncate max-w-[155px] mx-auto" title={`PO: ${col.poNumbers}`}>
+                              <span className="font-semibold text-slate-600 dark:text-slate-300">PO:</span>{' '}
+                              {col.poNumbers}
+                            </div>
+                            <div className="truncate max-w-[155px] mx-auto" title={`BL/AWB: ${col.blAwb}`}>
+                              <span className="font-semibold text-cyan-700 dark:text-cyan-300">BL/AWB:</span>{' '}
+                              {col.blAwb}
+                            </div>
+                            <div
+                              className="truncate max-w-[155px] mx-auto"
+                              title={`${tr.matrix.nfDocnumRow}: ${
+                                col.nfDocnum !== '-' ? col.nfDocnum : tr.matrix.nfPending
+                              }`}
+                            >
+                              <span className="font-semibold text-slate-600 dark:text-slate-300">
+                                {tr.matrix.nfDocnumRow}:
+                              </span>{' '}
+                              {col.nfDocnum !== '-' ? (
+                                <span className="font-semibold text-emerald-700 dark:text-emerald-300">
+                                  {col.nfDocnum}
+                                </span>
+                              ) : (
+                                <span className="text-amber-600 dark:text-amber-400">
+                                  {tr.matrix.nfPending}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </th>
+                    );
+                  })}
                   <th className="py-1.5 px-3 text-center font-semibold text-slate-600 dark:text-slate-300">
                     DRAWBACK
                   </th>
@@ -227,10 +371,14 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                     {tr.matrix.poRow}
                   </th>
-                  {matrix.columns.map((col) => (
+                  {visibleColumns.map((col) => (
                     <td
                       key={col.key}
-                      className="py-1 px-2 text-center font-mono text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate"
+                      className={`py-1 px-2 text-center font-mono text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20'
+                          : ''
+                      }`}
                       title={col.poNumbers}
                     >
                       {col.poNumbers}
@@ -245,10 +393,14 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                     {tr.matrix.blAwbRow}
                   </th>
-                  {matrix.columns.map((col) => (
+                  {visibleColumns.map((col) => (
                     <td
                       key={col.key}
-                      className="py-1 px-2 text-center font-mono text-cyan-700 dark:text-cyan-300 border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate"
+                      className={`py-1 px-2 text-center font-mono text-cyan-700 dark:text-cyan-300 border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20'
+                          : ''
+                      }`}
                       title={col.blAwb}
                     >
                       {col.blAwb}
@@ -263,10 +415,14 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800 whitespace-nowrap">
                     {tr.matrix.nfDocnumRow}
                   </th>
-                  {matrix.columns.map((col) => (
+                  {visibleColumns.map((col) => (
                     <td
                       key={col.key}
                       className={`py-1 px-2 text-center font-mono border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20 '
+                          : ''
+                      }${
                         col.nfDocnum !== '-'
                           ? 'font-semibold text-emerald-700 dark:text-emerald-300'
                           : col.kind === 'BL'
@@ -297,8 +453,16 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                     {tr.matrix.supplierRow}
                   </th>
-                  {matrix.columns.map((col) => (
-                    <td key={col.key} className="py-1 px-2 text-center text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate" title={col.supplier}>
+                  {visibleColumns.map((col) => (
+                    <td
+                      key={col.key}
+                      className={`py-1 px-2 text-center text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 max-w-[160px] truncate ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20'
+                          : ''
+                      }`}
+                      title={col.supplier}
+                    >
                       {col.supplier}
                     </td>
                   ))}
@@ -311,8 +475,15 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                     {tr.matrix.paymentRow}
                   </th>
-                  {matrix.columns.map((col) => (
-                    <td key={col.key} className="py-1 px-2 text-center font-mono text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800">
+                  {visibleColumns.map((col) => (
+                    <td
+                      key={col.key}
+                      className={`py-1 px-2 text-center font-mono text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20'
+                          : ''
+                      }`}
+                    >
                       {col.payment}
                     </td>
                   ))}
@@ -325,8 +496,15 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                     {tr.matrix.advValueRow}
                   </th>
-                  {matrix.columns.map((col) => (
-                    <td key={col.key} className="py-1 px-2 text-center font-mono tabular-nums text-slate-900 dark:text-slate-100 border-r border-slate-200 dark:border-slate-800">
+                  {visibleColumns.map((col) => (
+                    <td
+                      key={col.key}
+                      className={`py-1 px-2 text-center font-mono tabular-nums text-slate-900 dark:text-slate-100 border-r border-slate-200 dark:border-slate-800 ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20'
+                          : ''
+                      }`}
+                    >
                       {formatCurrency(col.advValue, col.currency)}
                     </td>
                   ))}
@@ -339,8 +517,15 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   <th className="py-1 px-3 text-right font-medium text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                     ETD
                   </th>
-                  {matrix.columns.map((col) => (
-                    <td key={col.key} className="py-1 px-2 text-center font-mono text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800">
+                  {visibleColumns.map((col) => (
+                    <td
+                      key={col.key}
+                      className={`py-1 px-2 text-center font-mono text-slate-700 dark:text-slate-300 border-r border-slate-200 dark:border-slate-800 ${
+                        !pendingOnly && col.isMigoReceived
+                          ? 'bg-emerald-500/5 dark:bg-emerald-950/20'
+                          : ''
+                      }`}
+                    >
                       {col.etd}
                     </td>
                   ))}
@@ -365,7 +550,7 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                   >
                     ETA
                   </th>
-                  {matrix.columns.map((col) => (
+                  {visibleColumns.map((col) => (
                     <td
                       key={col.key}
                       className={`py-1 px-2 text-center font-mono border-r border-slate-200 dark:border-slate-800 ${
@@ -393,7 +578,7 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                     QTD PEND. &amp; SAP AUDIT (MIGO / MIRO / DI)
                   </th>
                   <th className="py-2 px-3 text-center font-semibold border-x border-slate-700">{tr.matrix.acRef}</th>
-                  {matrix.columns.map((col) => (
+                  {visibleColumns.map((col) => (
                     <th key={col.key} className="py-2 px-3 text-right font-mono font-semibold border-r border-slate-700">
                       {separateByEtaDate && col.eta !== '-'
                         ? `${col.eta} · ${fmt(tr.matrix.qtdHeader, { kind: col.kind })}`
@@ -428,7 +613,7 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                             </span>
                           </div>
                         </td>
-                        {matrix.columns.map((col) => {
+                        {visibleColumns.map((col) => {
                           const colSum = sec.materials.reduce(
                             (s, m) => s + (m.quantities[col.key] || 0),
                             0
@@ -561,18 +746,34 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                             <td className="py-2 px-3 text-center font-mono text-[10px] text-slate-500 dark:text-slate-400 border-x border-slate-200 dark:border-slate-800">
                               {mat.acNumber || '-'}
                             </td>
-                            {matrix.columns.map((col) => {
+                            {visibleColumns.map((col) => {
                               const qty = mat.quantities[col.key] || 0;
+                              const isCellMigoReceived =
+                                !pendingOnly &&
+                                Boolean(mat.receivedCells?.[col.key] || col.isMigoReceived);
                               return (
                                 <td
                                   key={col.key}
                                   className={`py-2 px-3 text-right font-mono tabular-nums border-r border-slate-100 dark:border-slate-800 ${
                                     qty > 0
-                                      ? 'font-semibold text-slate-900 dark:text-white bg-cyan-500/5'
+                                      ? isCellMigoReceived
+                                        ? 'font-medium text-emerald-800/80 dark:text-emerald-300/80 bg-emerald-500/8 dark:bg-emerald-950/30'
+                                        : 'font-semibold text-slate-900 dark:text-white bg-cyan-500/5'
                                       : 'text-slate-300 dark:text-slate-700'
                                   }`}
                                 >
-                                  {qty > 0 ? formatNumber(qty, 0) : '-'}
+                                  {qty > 0 ? (
+                                    <div className="inline-flex items-center justify-end gap-1">
+                                      <span>{formatNumber(qty, 0)}</span>
+                                      {isCellMigoReceived && (
+                                        <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                                          MIGO OK
+                                        </span>
+                                      )}
+                                    </div>
+                                  ) : (
+                                    '-'
+                                  )}
                                 </td>
                               );
                             })}

@@ -26,7 +26,10 @@ import {
   detectSimilarMaterials,
   extractAvailableYears,
   filterFupItems,
+  getMatrixItemPendingQty,
   inferShipmentStatus,
+  isDeletedMatrixItem,
+  isItemOrOrderReceived,
   parseContainerCounts,
   resolveItemFilterDate,
 } from './comexEngine';
@@ -1332,4 +1335,122 @@ test('SAP Receipt & Ghost Order Audit (MIGO / MIRO / DI Cross-Check) accurately 
     'Action Required: Cleared/Invoiced, Missing MIGO'
   );
 });
+
+test('isItemOrOrderReceived and buildOrderStatusMatrix Pending-Only mode prune MIGO-received columns/rows/projects regardless of ETA and keep partial receipt open balances', () => {
+  // 1. Received via MIGO with a FUTURE ETA date (e.g. 2027-08-15) must still be treated as Already Received
+  const receivedFutureEta = normalizeFupRow(
+    {
+      PEDIDO: '4500030001',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '90001001',
+      DESCRICAO_MATERIAL: 'CABO RECEBIDO ETA FUTURO',
+      'ELEMENTO PEP': 'PRJ-REC-ONLY',
+      DESCRICAO_ELEMENTO_PEP: 'PROJETO 100% RECEBIDO',
+      STATUS_MIGO: 'RECEBIDO',
+      QUANTIDADE_PEDIDA: 500,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 500,
+      QUANTIDADE_PENDENTE: 0,
+      ETA: '2027-08-15',
+      DATA_ENTREGA_PREVISTA: '2027-08-20',
+      ULTIMO_PROCESSO_IMPORTACAO: 'MFX-00991/26',
+    },
+    0
+  );
+  assert.equal(isItemOrOrderReceived(receivedFutureEta), true);
+  assert.equal(getMatrixItemPendingQty(receivedFutureEta), 0);
+
+  // 2. Received above ordered quantity ("RECEBIDO ACIMA DO PEDIDO")
+  const overReceived = normalizeFupRow(
+    {
+      PEDIDO: '4500030002',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '90001002',
+      DESCRICAO_MATERIAL: 'CABO RECEBIDO ACIMA',
+      'ELEMENTO PEP': 'PRJ-REC-ONLY',
+      DESCRICAO_ELEMENTO_PEP: 'PROJETO 100% RECEBIDO',
+      STATUS_MIGO: 'RECEBIDO ACIMA DO PEDIDO',
+      QUANTIDADE_PEDIDA: 100,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 110,
+      QUANTIDADE_PENDENTE: 0,
+    },
+    1
+  );
+  assert.equal(isItemOrOrderReceived(overReceived), true);
+
+  // 3. Partial Receipt ("RECEBIMENTO PARCIAL") -> kept visible in Pending-Only mode, displaying only remaining open balance (2000 - 800 = 1200)
+  const partialReceiptOrder = normalizeFupRow(
+    {
+      PEDIDO: '6000030003',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '90001003',
+      DESCRICAO_MATERIAL: 'MANGUEIRA PARCIAL',
+      'ELEMENTO PEP': 'PRJ-ACTIVE-01',
+      DESCRICAO_ELEMENTO_PEP: 'PROJETO ATIVO COM SALDO',
+      STATUS_MIGO: 'RECEBIMENTO PARCIAL',
+      QUANTIDADE_PEDIDA: 2000,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 800,
+      QUANTIDADE_PENDENTE: 1200,
+      ETA: '2026-12-18',
+    },
+    2
+  );
+  assert.equal(isItemOrOrderReceived(partialReceiptOrder), false);
+  assert.equal(getMatrixItemPendingQty(partialReceiptOrder), 1200);
+
+  // 4. Deleted item (LOEKZ = "L" or STATUS_ITEM_SAP = "ITEM EXCLUIDO") -> always excluded in both modes
+  const deletedItem = normalizeFupRow(
+    {
+      PEDIDO: '4500030004',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '90001004',
+      DESCRICAO_MATERIAL: 'ITEM DELETADO SAP',
+      'ELEMENTO PEP': 'PRJ-DELETED',
+      LOEKZ: 'L',
+      STATUS_ITEM_SAP: 'ITEM EXCLUIDO',
+      QUANTIDADE_PEDIDA: 300,
+      QUANTIDADE_PENDENTE: 300,
+    },
+    3
+  );
+  assert.equal(isDeletedMatrixItem(deletedItem), true);
+
+  const sampleItems = [
+    receivedFutureEta,
+    overReceived,
+    partialReceiptOrder,
+    deletedItem,
+  ];
+
+  // State 1: Pending-Only Mode ON (pendingOnly = true)
+  const pendingMatrix = buildOrderStatusMatrix(sampleItems, {}, false, true);
+  // Only PO 6000030003 remains; MFX-00991/26 and PO 4500030002 (received) and PO 4500030004 (deleted) are pruned!
+  assert.equal(pendingMatrix.columns.length, 1);
+  assert.equal(pendingMatrix.columns[0].number, '6000030003');
+  assert.equal(pendingMatrix.hiddenReceivedColumnCount, 2);
+  // Project PRJ-REC-ONLY is completely pruned because it has 0 pending material rows left
+  assert.equal(pendingMatrix.sections.length, 1);
+  assert.equal(pendingMatrix.sections[0].pepCode, 'PRJ-ACTIVE-01');
+  assert.equal(pendingMatrix.sections[0].materials.length, 1);
+  // Cell value displays only the remaining open balance (1200), not full ordered (2000)
+  assert.equal(
+    pendingMatrix.sections[0].materials[0].quantities['PO:6000030003'],
+    1200
+  );
+
+  // State 2: Full View Mode OFF (pendingOnly = false)
+  const fullMatrix = buildOrderStatusMatrix(sampleItems, {}, false, false);
+  // All 3 non-deleted columns are present (deletedItem is still excluded)
+  assert.equal(fullMatrix.columns.length, 3);
+  const mfx991Col = fullMatrix.columns.find((c) => c.number === 'MFX-00991/26');
+  assert.ok(mfx991Col);
+  assert.equal(mfx991Col.isMigoReceived, true);
+  // In Full View, partialReceiptOrder displays full ordered quantity (2000)
+  const activeSec = fullMatrix.sections.find((s) => s.pepCode === 'PRJ-ACTIVE-01');
+  assert.ok(activeSec);
+  assert.equal(
+    activeSec.materials[0].quantities['PO:6000030003'],
+    2000
+  );
+});
+
 

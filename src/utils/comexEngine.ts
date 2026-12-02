@@ -1094,11 +1094,79 @@ export function buildShipmentProcesses(
   return rows.sort((a, b) => a.ref.localeCompare(b.ref));
 }
 
+export function isDeletedMatrixItem(
+  row: Pick<FupItemRow, 'LOEKZ' | 'STATUS_ITEM_SAP' | 'STATUS_PRAZO_ENTREGA'>
+): boolean {
+  const loekz = (row.LOEKZ || '').trim().toUpperCase();
+  const statusItemSap = (row.STATUS_ITEM_SAP || '').trim().toUpperCase();
+  const statusPrazo = (row.STATUS_PRAZO_ENTREGA || '').trim().toUpperCase();
+  return (
+    loekz === 'L' ||
+    statusItemSap === 'ITEM EXCLUIDO' ||
+    statusItemSap === 'ITEM EXCLUÍDO' ||
+    statusPrazo === 'ITEM EXCLUIDO'
+  );
+}
+
+export function isItemOrOrderReceived(
+  row: Pick<
+    FupItemRow,
+    | 'STATUS_MIGO'
+    | 'QUANTIDADE_RECEBIDA_LIQUIDA'
+    | 'QUANTIDADE_PEDIDA'
+    | 'QUANTIDADE_PENDENTE'
+  >
+): boolean {
+  const statusMigo = (row.STATUS_MIGO || '').trim().toUpperCase();
+  if (
+    statusMigo === 'RECEBIDO' ||
+    statusMigo === 'RECEBIDO ACIMA DO PEDIDO'
+  ) {
+    return true;
+  }
+  const qtdPedida = Number(row.QUANTIDADE_PEDIDA) || 0;
+  const qtdRecebida = Number(row.QUANTIDADE_RECEBIDA_LIQUIDA) || 0;
+  const qtdPendente = Number(row.QUANTIDADE_PENDENTE) || 0;
+
+  if (qtdPedida > 0 && qtdRecebida >= qtdPedida) {
+    return true;
+  }
+  if (qtdPendente <= 0 && qtdRecebida > 0) {
+    return true;
+  }
+  return false;
+}
+
+export function getMatrixItemPendingQty(row: FupItemRow): number {
+  if (isDeletedMatrixItem(row) || isItemOrOrderReceived(row)) {
+    return 0;
+  }
+  const qtdPedida = Number(row.QUANTIDADE_PEDIDA) || 0;
+  const qtdRecebida = Number(row.QUANTIDADE_RECEBIDA_LIQUIDA) || 0;
+  const qtdPendente = Number(row.QUANTIDADE_PENDENTE) || 0;
+  const statusMigo = (row.STATUS_MIGO || '').trim().toUpperCase();
+
+  if (statusMigo === 'RECEBIMENTO PARCIAL' && qtdPedida > qtdRecebida) {
+    return Math.max(0, qtdPedida - qtdRecebida);
+  }
+  if (qtdPendente > 0) {
+    return qtdPendente;
+  }
+  if (qtdPedida > qtdRecebida) {
+    return Math.max(0, qtdPedida - qtdRecebida);
+  }
+  return 0;
+}
+
 export function buildOrderStatusMatrix(
   items: FupItemRow[],
   overridesMap: Record<string, ShipmentOverrides>,
-  separateByEtaDate = false
+  separateByEtaDate = false,
+  pendingOnly = false
 ): OrderStatusMatrixData {
+  // Always exclude deleted items (LOEKZ === "L" or STATUS_ITEM_SAP === "ITEM EXCLUIDO")
+  const nonDeletedItems = items.filter((item) => !isDeletedMatrixItem(item));
+
   // Pre-collect process-level POs, BL/AWB, NF (DOCNUM from col AQ PROCESSOS_JSON), ETD, and ETA for cargo already at BL
   const procMetaMap = new Map<
     string,
@@ -1126,7 +1194,7 @@ export function buildOrderStatusMatrix(
     return meta;
   };
 
-  for (const item of items) {
+  for (const item of nonDeletedItems) {
     if (Array.isArray(item.processos)) {
       for (const p of item.processos) {
         const pRef = String(p?.NUM_PROCESSO || '').trim();
@@ -1176,6 +1244,9 @@ export function buildOrderStatusMatrix(
       _poSet: Set<string>;
       _blSet: Set<string>;
       _nfSet: Set<string>;
+      _allReceived: boolean;
+      _pendingQtySum: number;
+      _fullQtySum: number;
     }
   >();
 
@@ -1217,9 +1288,38 @@ export function buildOrderStatusMatrix(
     return { key, isBl, number, etdIso, etaIso, itemBl, itemNf };
   };
 
-  for (const item of items) {
+  let hiddenReceivedItemCount = 0;
+  const allMaterialKeySet = new Set<string>();
+  const pendingMaterialKeySet = new Set<string>();
+
+  for (const item of nonDeletedItems) {
+    const itemReceived = isItemOrOrderReceived(item);
+    const itemPendingQty = getMatrixItemPendingQty(item);
+    if (itemReceived || itemPendingQty <= 0) {
+      hiddenReceivedItemCount += 1;
+    }
+
+    const rawPepCode = (item.ELEMENTO_PEP || item.projectCode || item.ELEMENTO_PEP_INTERNO || '').trim();
+    const pepCode = rawPepCode || 'SEM ELEMENTO PEP';
+    const pepDesc = (item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || '').trim() || pepCode;
+    const sectionKey = `${pepCode}::${pepDesc}`;
+    const matKey = item.MATERIAL || item.DESCRICAO_MATERIAL || item.id;
+    const fullRowKey = `${sectionKey}::${matKey}`;
+    allMaterialKeySet.add(fullRowKey);
+    if (!itemReceived && itemPendingQty > 0) {
+      pendingMaterialKeySet.add(fullRowKey);
+    }
+
     const { key, isBl, number, etdIso, etaIso, itemBl, itemNf } = getItemColKey(item);
     if (!number) continue;
+
+    const itemFullQty = isBl
+      ? item.FUP_QUANTIDADE_DI > 0
+        ? item.FUP_QUANTIDADE_DI
+        : item.QUANTIDADE_PEDIDA
+      : item.QUANTIDADE_PEDIDA > 0
+        ? item.QUANTIDADE_PEDIDA
+        : item.QUANTIDADE_PENDENTE;
 
     const existing = colMap.get(key);
     const ov = isBl ? overridesMap[number] : overridesMap[item.PEDIDO];
@@ -1253,9 +1353,17 @@ export function buildOrderStatusMatrix(
         _poSet: poSet,
         _blSet: blSet,
         _nfSet: nfSet,
+        _allReceived: itemReceived || itemPendingQty <= 0,
+        _pendingQtySum: itemPendingQty,
+        _fullQtySum: itemFullQty,
       });
     } else {
       existing.advValue += item.VALOR_LIQUIDO;
+      existing._pendingQtySum += itemPendingQty;
+      existing._fullQtySum += itemFullQty;
+      if (!itemReceived && itemPendingQty > 0) {
+        existing._allReceived = false;
+      }
       if (item.PEDIDO) {
         existing._poSet.add(item.PEDIDO);
         existing.poNumbers = Array.from(existing._poSet).join(', ') || '-';
@@ -1277,8 +1385,13 @@ export function buildOrderStatusMatrix(
     }
   }
 
-  const columns: MatrixColumnMeta[] = Array.from(colMap.values())
-    .map(({ _poSet, _blSet, _nfSet, ...col }) => col)
+  const allColumns: MatrixColumnMeta[] = Array.from(colMap.values())
+    .map(({ _poSet, _blSet, _nfSet, _allReceived, _pendingQtySum, _fullQtySum, ...col }) => ({
+      ...col,
+      isMigoReceived: _allReceived || _pendingQtySum <= 0,
+      totalPendingQty: _pendingQtySum,
+      totalFullQty: _fullQtySum,
+    }))
     .sort((a, b) => {
       if (separateByEtaDate) {
         const etaA = a.etaIso || '9999-99-99';
@@ -1292,6 +1405,12 @@ export function buildOrderStatusMatrix(
       return a.number.localeCompare(b.number);
     });
 
+  const totalAllColumnCount = allColumns.length;
+  const pendingColumnCount = allColumns.filter(
+    (c) => !c.isMigoReceived && (c.totalPendingQty ?? 0) > 0
+  ).length;
+  const hiddenReceivedColumnCount = Math.max(0, totalAllColumnCount - pendingColumnCount);
+
   // Group by Project ELEMENTO PEP -> Material
   const sectionMap = new Map<
     string,
@@ -1303,7 +1422,15 @@ export function buildOrderStatusMatrix(
     }
   >();
 
-  for (const item of items) {
+  for (const item of nonDeletedItems) {
+    const itemReceived = isItemOrOrderReceived(item);
+    const itemPendingQty = getMatrixItemPendingQty(item);
+
+    // When Pending-Only is ON, exclude already-received items regardless of ETA / DATA_ENTREGA_PREVISTA
+    if (pendingOnly && (itemReceived || itemPendingQty <= 0)) {
+      continue;
+    }
+
     const rawPepCode = (item.ELEMENTO_PEP || item.projectCode || item.ELEMENTO_PEP_INTERNO || '').trim();
     const pepCode = rawPepCode || 'SEM ELEMENTO PEP';
     const pepDesc = (item.DESCRICAO_ELEMENTO_PEP || item.projectDescription || '').trim() || pepCode;
@@ -1344,7 +1471,7 @@ export function buildOrderStatusMatrix(
         ncm: item.FUP_NCMS || '-',
         um: item.UNIDADE || 'UND',
         estoque: item.ESTOQUE_SOMA_TRES_CATEGORIAS_PLANTA_0003,
-        pendingQty: Math.max(0, item.QUANTIDADE_PENDENTE),
+        pendingQty: itemPendingQty,
         statusMigo: item.STATUS_MIGO || 'SEM RECEBIMENTO',
         statusMiro: item.STATUS_MIRO || 'SEM MIRO',
         ultimaDataRecebimento: cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO),
@@ -1355,12 +1482,13 @@ export function buildOrderStatusMatrix(
         elementoPep: displayPep,
         elementoPepCode: rawPepCode || (pepCode !== 'SEM ELEMENTO PEP' ? pepCode : ''),
         quantities: {},
+        receivedCells: {},
         qtdAcDefault: 0,
         acNumber: item.FUP_ATO_CONCESSORIO,
       };
       section.materialsMap.set(matKey, matRow);
     } else {
-      matRow.pendingQty += Math.max(0, item.QUANTIDADE_PENDENTE);
+      matRow.pendingQty += itemPendingQty;
       const itemRecIso = cleanValidIsoDate(item.ULTIMA_DATA_RECEBIMENTO);
       if (itemRecIso && (!matRow.ultimaDataRecebimento || itemRecIso > matRow.ultimaDataRecebimento)) {
         matRow.ultimaDataRecebimento = itemRecIso;
@@ -1396,37 +1524,99 @@ export function buildOrderStatusMatrix(
     }
 
     const { key: colKey, isBl } = getItemColKey(item);
-    const qtyForCol = isBl
-      ? item.FUP_QUANTIDADE_DI > 0
-        ? item.FUP_QUANTIDADE_DI
-        : item.QUANTIDADE_PEDIDA
-      : item.QUANTIDADE_PENDENTE > 0
-        ? item.QUANTIDADE_PENDENTE
-        : item.QUANTIDADE_PEDIDA;
+    const qtyForCol = pendingOnly
+      ? itemPendingQty
+      : isBl
+        ? item.FUP_QUANTIDADE_DI > 0
+          ? item.FUP_QUANTIDADE_DI
+          : item.QUANTIDADE_PEDIDA
+        : item.QUANTIDADE_PEDIDA > 0
+          ? item.QUANTIDADE_PEDIDA
+          : item.QUANTIDADE_PENDENTE;
 
     matRow.quantities[colKey] = (matRow.quantities[colKey] || 0) + qtyForCol;
+    if (matRow.receivedCells) {
+      const prevCellReceived = matRow.receivedCells[colKey];
+      matRow.receivedCells[colKey] =
+        prevCellReceived === undefined ? itemReceived : prevCellReceived && itemReceived;
+    }
     if (item.FUP_ATO_CONCESSORIO) {
       matRow.qtdAcDefault += item.QUANTIDADE_PEDIDA;
       if (!matRow.acNumber) matRow.acNumber = item.FUP_ATO_CONCESSORIO;
     }
   }
 
-  const sections: MatrixProjectSection[] = Array.from(sectionMap.values()).map((sec) => ({
-    sectionKey: sec.sectionKey,
-    pepCode: sec.pepCode,
-    pepDescription: sec.pepDescription,
-    label:
-      sec.pepCode && sec.pepCode !== '-' && sec.pepCode !== 'SEM ELEMENTO PEP' && sec.pepDescription && sec.pepDescription !== sec.pepCode
-        ? `${sec.pepCode} - ${sec.pepDescription}`
-        : sec.pepCode !== '-'
-          ? sec.pepCode
-          : sec.pepDescription,
-    materials: Array.from(sec.materialsMap.values()).sort((a, b) =>
-      a.materialCode.localeCompare(b.materialCode)
-    ),
-  }));
+  // Dynamic Column Pruning when pendingOnly is ON:
+  // Remove any dynamic PO or BL column whose items have all been received via MIGO (total pending quantity === 0)
+  const rawSections = Array.from(sectionMap.values());
+  const columns = pendingOnly
+    ? allColumns.filter((col) => {
+        if (col.isMigoReceived || (col.totalPendingQty ?? 0) <= 0) return false;
+        const colQtySum = rawSections.reduce(
+          (acc, sec) =>
+            acc +
+            Array.from(sec.materialsMap.values()).reduce(
+              (mAcc, m) => mAcc + (m.quantities[col.key] || 0),
+              0
+            ),
+          0
+        );
+        return colQtySum > 0;
+      })
+    : allColumns;
 
-  return { columns, sections };
+  const visibleColKeys = new Set(columns.map((c) => c.key));
+
+  // Dynamic Row & Project Pruning when pendingOnly is ON:
+  const sections: MatrixProjectSection[] = rawSections
+    .map((sec) => {
+      const materials = Array.from(sec.materialsMap.values())
+        .filter((mat) => {
+          if (!pendingOnly) return true;
+          const visibleRowPendingSum = Array.from(visibleColKeys).reduce(
+            (sum, colKey) => sum + (mat.quantities[colKey] || 0),
+            0
+          );
+          return mat.pendingQty > 0 && visibleRowPendingSum > 0;
+        })
+        .sort((a, b) => a.materialCode.localeCompare(b.materialCode));
+
+      return {
+        sectionKey: sec.sectionKey,
+        pepCode: sec.pepCode,
+        pepDescription: sec.pepDescription,
+        label:
+          sec.pepCode &&
+          sec.pepCode !== '-' &&
+          sec.pepCode !== 'SEM ELEMENTO PEP' &&
+          sec.pepDescription &&
+          sec.pepDescription !== sec.pepCode
+            ? `${sec.pepCode} - ${sec.pepDescription}`
+            : sec.pepCode !== '-'
+              ? sec.pepCode
+              : sec.pepDescription,
+        materials,
+      };
+    })
+    .filter((sec) => sec.materials.length > 0);
+
+  const visibleMaterialCount = sections.reduce((sum, s) => sum + s.materials.length, 0);
+  const hiddenReceivedMaterialCount = Math.max(
+    0,
+    allMaterialKeySet.size - pendingMaterialKeySet.size
+  );
+
+  return {
+    columns,
+    sections,
+    pendingOnly,
+    totalAllColumnCount,
+    pendingColumnCount,
+    hiddenReceivedColumnCount,
+    totalMaterialCount: visibleMaterialCount,
+    hiddenReceivedMaterialCount,
+    hiddenReceivedItemCount,
+  };
 }
 
 export function buildCashFlowData(
