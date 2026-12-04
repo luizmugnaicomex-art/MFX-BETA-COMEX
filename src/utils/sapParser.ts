@@ -2,6 +2,7 @@ import * as XLSX from 'xlsx';
 import type {
   AuditReceiptStatus,
   DeliveryStatus,
+  EffectiveQtySource,
   FaturaJson,
   FinanceiroJson,
   FiscalDetailJson,
@@ -416,6 +417,112 @@ export function resolveProjectPepFields(input: {
   };
 }
 
+export interface EffectiveQuantityResolution {
+  poOrderedQty: number;
+  diDeclaredQty: number;
+  receivedNetQty: number;
+  effectiveShipmentQty: number;
+  effectivePendingQty: number;
+  qtySource: EffectiveQtySource;
+  overToleranceDelta: number;
+}
+
+export function resolveEffectiveQuantities(input: {
+  poOrderedQty: unknown;
+  diDeclaredQty: unknown;
+  receivedNetQty: unknown;
+  statusMigo?: unknown;
+  elikz?: unknown;
+  loekz?: unknown;
+  rawPendingQty?: unknown;
+}): EffectiveQuantityResolution {
+  const poOrderedQty = Math.max(0, parseNumber(input.poOrderedQty));
+  const diDeclaredQty = Math.max(0, parseNumber(input.diDeclaredQty));
+  const receivedNetQty = Math.max(0, parseNumber(input.receivedNetQty));
+
+  // Rule 1: effectiveShipmentQty prioritizes FUP_QUANTIDADE_DI (> 0) over MENGE / QUANTIDADE_PEDIDA
+  const hasDiQty = diDeclaredQty > 0;
+  const effectiveShipmentQty = hasDiQty ? diDeclaredQty : poOrderedQty;
+  const qtySource: EffectiveQtySource = hasDiQty ? 'DI' : 'PO';
+
+  // Rule 3: overToleranceDelta = diDeclaredQty > 0 ? diDeclaredQty - poOrderedQty : 0
+  const overToleranceDelta = hasDiQty
+    ? Math.round((diDeclaredQty - poOrderedQty) * 10000) / 10000
+    : 0;
+
+  // Rule 2: effectivePendingQty (Accounting for Over-Tolerance UEBTO)
+  const migo = String(input.statusMigo || '').trim().toUpperCase();
+  const isMigoReceived =
+    migo === 'RECEBIDO' || migo === 'RECEBIDO ACIMA DO PEDIDO';
+  const isClosedElikz = normalizeElikz(input.elikz) === 'X';
+  const isDeletedLoekz = String(input.loekz || '').trim().toUpperCase() === 'L';
+
+  let effectivePendingQty = 0;
+  if (isMigoReceived || isClosedElikz || isDeletedLoekz) {
+    effectivePendingQty = 0;
+  } else if (
+    !hasDiQty &&
+    input.rawPendingQty !== undefined &&
+    input.rawPendingQty !== null &&
+    input.rawPendingQty !== '' &&
+    parseNumber(input.rawPendingQty) <= 0 &&
+    receivedNetQty === 0
+  ) {
+    effectivePendingQty = 0;
+  } else {
+    effectivePendingQty = Math.max(
+      0,
+      Math.round((effectiveShipmentQty - receivedNetQty) * 10000) / 10000
+    );
+  }
+
+  return {
+    poOrderedQty,
+    diDeclaredQty,
+    receivedNetQty,
+    effectiveShipmentQty,
+    effectivePendingQty,
+    qtySource,
+    overToleranceDelta,
+  };
+}
+
+export function getItemQtyProfile(
+  item: Partial<FupItemRow>
+): EffectiveQuantityResolution {
+  const poOrderedQty =
+    item.poOrderedQty !== undefined && item.poOrderedQty > 0
+      ? item.poOrderedQty
+      : parseNumber(item.QUANTIDADE_PEDIDA);
+
+  const fiscalJsonDi = Array.isArray(item.detalhesFiscais)
+    ? item.detalhesFiscais.reduce(
+        (sum, entry) =>
+          sum + parseNumber(entry?.QUANTIDADE_DI ?? entry?.FUP_QUANTIDADE_DI),
+        0
+      )
+    : 0;
+  const rawDi =
+    item.diDeclaredQty !== undefined && item.diDeclaredQty > 0
+      ? item.diDeclaredQty
+      : parseNumber(item.FUP_QUANTIDADE_DI) || fiscalJsonDi;
+
+  const receivedNetQty =
+    item.receivedNetQty !== undefined
+      ? item.receivedNetQty
+      : parseNumber(item.QUANTIDADE_RECEBIDA_LIQUIDA);
+
+  return resolveEffectiveQuantities({
+    poOrderedQty,
+    diDeclaredQty: rawDi,
+    receivedNetQty,
+    statusMigo: item.STATUS_MIGO,
+    elikz: item.ELIKZ,
+    loekz: item.LOEKZ,
+    rawPendingQty: item.QUANTIDADE_PENDENTE,
+  });
+}
+
 export function normalizeFupRow(raw: Record<string, unknown>, index: number): FupItemRow {
   const rawProcStr = String(pick(raw, 'PROCESSOS_JSON') || '[]');
   const rawFiscalStr = String(pick(raw, 'DETALHES_FISCAIS_JSON') || '[]');
@@ -441,17 +548,45 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
   const elikz = normalizeElikz(pick(raw, 'ELIKZ'));
   const statusItemSap = String(pick(raw, 'STATUS_ITEM_SAP') || (loekz === 'L' ? 'ITEM EXCLUIDO' : 'ATIVO')).trim();
 
-  const qtdPedida = parseNumber(pick(raw, 'QUANTIDADE_PEDIDA', 'MENGE'));
-  const qtdRecebida = parseNumber(pick(raw, 'QUANTIDADE_RECEBIDA_LIQUIDA', 'WEMNG'));
-  const qtdPendenteRaw = pick(raw, 'QUANTIDADE_PENDENTE', 'QUANTIDADE_PENDENTE_EKET');
-  const qtdPendente =
-    qtdPendenteRaw !== '' ? parseNumber(qtdPendenteRaw) : Math.max(0, qtdPedida - qtdRecebida);
+  const sumFiscalJson = (getter: (f: FiscalDetailJson) => unknown): number => {
+    if (!Array.isArray(detalhesFiscais) || detalhesFiscais.length === 0) return 0;
+    return detalhesFiscais.reduce((sum, entry) => sum + parseNumber(getter(entry)), 0);
+  };
+
+  const qtdPedida = parseNumber(
+    pickDefined(raw, 'QUANTIDADE_PEDIDA', 'MENGE', 'QTD_PEDIDA', '__COL_N__', '__COL_M__')
+  );
+  const qtdRecebida = parseNumber(
+    pickDefined(raw, 'QUANTIDADE_RECEBIDA_LIQUIDA', 'WEMNG', 'QTD_RECEBIDA')
+  );
+  const flatQtdDi = parseNumber(
+    pickDefined(raw, 'FUP_QUANTIDADE_DI', 'QUANTIDADE_DI', 'QTD_DI', '__COL_CW__', '__COL_CR__')
+  );
+  const fiscalJsonQtdDi = sumFiscalJson(
+    (f) => f.QUANTIDADE_DI ?? f.FUP_QUANTIDADE_DI
+  );
+  const qtdDi = flatQtdDi > 0 ? flatQtdDi : fiscalJsonQtdDi;
+
+  const statusMigo = normalizeStatusMigo(pick(raw, 'STATUS_MIGO'), qtdRecebida, qtdPedida);
+  const qtdPendenteRaw = pickDefined(raw, 'QUANTIDADE_PENDENTE', 'QUANTIDADE_PENDENTE_EKET');
+
+  const qtyRes = resolveEffectiveQuantities({
+    poOrderedQty: qtdPedida,
+    diDeclaredQty: qtdDi,
+    receivedNetQty: qtdRecebida,
+    statusMigo,
+    elikz,
+    loekz,
+    rawPendingQty: qtdPendenteRaw,
+  });
+
+  const qtdPendente = qtyRes.effectivePendingQty;
   const pctRecRaw = pick(raw, 'PERCENTUAL_RECEBIMENTO');
   const pctRec =
     pctRecRaw !== ''
       ? parseNumber(pctRecRaw)
-      : qtdPedida > 0
-        ? Math.min(100, Math.round((qtdRecebida / qtdPedida) * 1000) / 10)
+      : qtyRes.effectiveShipmentQty > 0
+        ? Math.min(100, Math.round((qtdRecebida / qtyRes.effectiveShipmentQty) * 1000) / 10)
         : 0;
 
   const diasAtraso = parseNumber(pick(raw, 'DIAS_ATRASO_ENTREGA'));
@@ -490,11 +625,6 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
     firstProc.NUM_ATO_CONCESS ||
     '';
 
-  const sumFiscalJson = (getter: (f: FiscalDetailJson) => unknown): number => {
-    if (!Array.isArray(detalhesFiscais) || detalhesFiscais.length === 0) return 0;
-    return detalhesFiscais.reduce((sum, entry) => sum + parseNumber(getter(entry)), 0);
-  };
-
   const rawVa = pickDefined(raw, 'FUP_VALOR_ADUANEIRO');
   const rawIi = pickDefined(raw, 'FUP_TOTAL_II_ITEM');
   const rawIpi = pickDefined(raw, 'FUP_TOTAL_IPI_ITEM');
@@ -522,7 +652,6 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
   const documentosMiro = String(
     pick(raw, 'FUP_DOCUMENTOS_MIRO') || faturas.map((f) => f.MIRO_BELNR).filter(Boolean).join(', ')
   ).trim();
-  const statusMigo = normalizeStatusMigo(pick(raw, 'STATUS_MIGO'), qtdRecebida, qtdPedida);
   const statusMiro = normalizeStatusMiro(
     pick(raw, 'STATUS_MIRO'),
     Boolean(documentosMiro) || faturas.length > 0
@@ -566,9 +695,16 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
         ''
     ).trim(),
 
-    QUANTIDADE_PEDIDA: qtdPedida,
-    QUANTIDADE_RECEBIDA_LIQUIDA: qtdRecebida,
-    QUANTIDADE_PENDENTE: qtdPendente,
+    QUANTIDADE_PEDIDA: qtyRes.poOrderedQty,
+    QUANTIDADE_RECEBIDA_LIQUIDA: qtyRes.receivedNetQty,
+    QUANTIDADE_PENDENTE: qtyRes.effectivePendingQty,
+    poOrderedQty: qtyRes.poOrderedQty,
+    diDeclaredQty: qtyRes.diDeclaredQty,
+    receivedNetQty: qtyRes.receivedNetQty,
+    effectiveShipmentQty: qtyRes.effectiveShipmentQty,
+    effectivePendingQty: qtyRes.effectivePendingQty,
+    qtySource: qtyRes.qtySource,
+    overToleranceDelta: qtyRes.overToleranceDelta,
     PERCENTUAL_RECEBIMENTO: pctRec,
     DATA_PROGRAMACAO_FORNECIMENTO: parseExcelDate(pick(raw, 'DATA_PROGRAMACAO_FORNECIMENTO')),
     DATA_ENTREGA_PREVISTA: parseExcelDate(pick(raw, 'DATA_ENTREGA_PREVISTA', 'EINDT')),
@@ -606,7 +742,7 @@ export function normalizeFupRow(raw: Record<string, unknown>, index: number): Fu
     FUP_CANAL_PARAMETRIZACAO: normalizeChannel(
       pick(raw, 'FUP_CANAL_PARAMETRIZACAO') || matchedProc.CANAL_PARAMETRIZ
     ),
-    FUP_QUANTIDADE_DI: parseNumber(pick(raw, 'FUP_QUANTIDADE_DI')),
+    FUP_QUANTIDADE_DI: qtyRes.diDeclaredQty,
     CONHECIMENTO_EMBARQUE: String(
       pick(
         raw,
@@ -737,24 +873,88 @@ export function parseFupWorkbook(buffer: ArrayBuffer): {
   const aoa = XLSX.utils.sheet_to_json<unknown[]>(sheet, { header: 1, defval: '' });
   const headerRow = Array.isArray(aoa[0]) ? aoa[0] : [];
   const colFmHeader = String(headerRow[168] ?? '').trim();
+  const colCwHeader = String(headerRow[100] ?? '').trim();
+  const colCrHeader = String(headerRow[95] ?? '').trim();
+  const colNHeader = String(headerRow[13] ?? '').trim();
+  const colMHeader = String(headerRow[12] ?? '').trim();
 
   const items = rawRows
     .map((row, idx) => {
+      const aoaRow = Array.isArray(aoa[idx + 1]) ? aoa[idx + 1] : [];
+      let nextRow: Record<string, unknown> = row;
+
       // Support positional Column FM (0-based index 168 / 169th column) when ELEMENTO PEP header is at FM
       const hasPepHeader =
-        pickDefined(row, 'ELEMENTO PEP', 'ELEMENTO_PEP') !== undefined;
-      if (!hasPepHeader && Array.isArray(aoa[idx + 1]) && aoa[idx + 1].length > 168) {
-        const fmVal = aoa[idx + 1][168];
+        pickDefined(nextRow, 'ELEMENTO PEP', 'ELEMENTO_PEP') !== undefined;
+      if (!hasPepHeader && aoaRow.length > 168) {
+        const fmVal = aoaRow[168];
         if (
           fmVal !== undefined &&
           fmVal !== null &&
           fmVal !== '' &&
           (!colFmHeader || colFmHeader.toUpperCase().includes('PEP'))
         ) {
-          return { ...row, 'ELEMENTO PEP': fmVal };
+          nextRow = { ...nextRow, 'ELEMENTO PEP': fmVal };
         }
       }
-      return row;
+
+      // Support positional Column CW (index 100) / Column CR (index 95) for FUP_QUANTIDADE_DI
+      const hasDiQtyHeader =
+        pickDefined(nextRow, 'FUP_QUANTIDADE_DI', 'QUANTIDADE_DI', 'QTD_DI') !== undefined;
+      if (!hasDiQtyHeader) {
+        const cwVal = aoaRow.length > 100 ? aoaRow[100] : undefined;
+        const crVal = aoaRow.length > 95 ? aoaRow[95] : undefined;
+        if (
+          cwVal !== undefined &&
+          cwVal !== null &&
+          cwVal !== '' &&
+          (!colCwHeader ||
+            colCwHeader.toUpperCase().includes('QUANTIDADE_DI') ||
+            colCwHeader.toUpperCase().includes('QTD_DI'))
+        ) {
+          nextRow = { ...nextRow, __COL_CW__: cwVal };
+        } else if (
+          crVal !== undefined &&
+          crVal !== null &&
+          crVal !== '' &&
+          (!colCrHeader ||
+            colCrHeader.toUpperCase().includes('QUANTIDADE_DI') ||
+            colCrHeader.toUpperCase().includes('QTD_DI'))
+        ) {
+          nextRow = { ...nextRow, __COL_CR__: crVal };
+        }
+      }
+
+      // Support positional Column N (index 13) / Column M (index 12) for MENGE / QUANTIDADE_PEDIDA
+      const hasPoQtyHeader =
+        pickDefined(nextRow, 'QUANTIDADE_PEDIDA', 'MENGE', 'QTD_PEDIDA') !== undefined;
+      if (!hasPoQtyHeader) {
+        const nVal = aoaRow.length > 13 ? aoaRow[13] : undefined;
+        const mVal = aoaRow.length > 12 ? aoaRow[12] : undefined;
+        if (
+          nVal !== undefined &&
+          nVal !== null &&
+          nVal !== '' &&
+          (!colNHeader ||
+            colNHeader.toUpperCase().includes('MENGE') ||
+            colNHeader.toUpperCase().includes('QUANTIDADE') ||
+            colNHeader.toUpperCase().includes('QTD'))
+        ) {
+          nextRow = { ...nextRow, __COL_N__: nVal };
+        } else if (
+          mVal !== undefined &&
+          mVal !== null &&
+          mVal !== '' &&
+          (!colMHeader ||
+            colMHeader.toUpperCase().includes('MENGE') ||
+            colMHeader.toUpperCase().includes('QUANTIDADE') ||
+            colMHeader.toUpperCase().includes('QTD'))
+        ) {
+          nextRow = { ...nextRow, __COL_M__: mVal };
+        }
+      }
+
+      return nextRow;
     })
     .filter((row) => Object.values(row).some((v) => v !== '' && v !== null && v !== undefined))
     .map((row, idx) => normalizeFupRow(row, idx));
@@ -768,6 +968,9 @@ export function sanitizeHydratedFupRows(rows: FupItemRow[]): FupItemRow[] {
     const processos = Array.isArray(item.processos)
       ? item.processos
       : safeJsonParse<ProcessDetailJson[]>(item.rawJsonStrings?.PROCESSOS_JSON, []);
+    const detalhesFiscais = Array.isArray(item.detalhesFiscais)
+      ? item.detalhesFiscais
+      : safeJsonParse<FiscalDetailJson[]>(item.rawJsonStrings?.DETALHES_FISCAIS_JSON, []);
     const firstProc: ProcessDetailJson = processos[0] || {};
     const lastProc: ProcessDetailJson =
       processos.length > 0 ? processos[processos.length - 1] || firstProc : firstProc;
@@ -814,8 +1017,35 @@ export function sanitizeHydratedFupRows(rows: FupItemRow[]): FupItemRow[] {
       elikz,
     });
 
+    const fiscalJsonDi = detalhesFiscais.reduce(
+      (sum, entry) =>
+        sum + parseNumber(entry?.QUANTIDADE_DI ?? entry?.FUP_QUANTIDADE_DI),
+      0
+    );
+    const rawDi = parseNumber(item.FUP_QUANTIDADE_DI ?? item.diDeclaredQty) || fiscalJsonDi;
+    const qtyRes = resolveEffectiveQuantities({
+      poOrderedQty: item.QUANTIDADE_PEDIDA ?? item.poOrderedQty,
+      diDeclaredQty: rawDi,
+      receivedNetQty: item.QUANTIDADE_RECEBIDA_LIQUIDA ?? item.receivedNetQty,
+      statusMigo,
+      elikz,
+      loekz: item.LOEKZ,
+      rawPendingQty: item.QUANTIDADE_PENDENTE,
+    });
+
     return {
       ...item,
+      QUANTIDADE_PEDIDA: qtyRes.poOrderedQty,
+      QUANTIDADE_RECEBIDA_LIQUIDA: qtyRes.receivedNetQty,
+      QUANTIDADE_PENDENTE: qtyRes.effectivePendingQty,
+      FUP_QUANTIDADE_DI: qtyRes.diDeclaredQty,
+      poOrderedQty: qtyRes.poOrderedQty,
+      diDeclaredQty: qtyRes.diDeclaredQty,
+      receivedNetQty: qtyRes.receivedNetQty,
+      effectiveShipmentQty: qtyRes.effectiveShipmentQty,
+      effectivePendingQty: qtyRes.effectivePendingQty,
+      qtySource: qtyRes.qtySource,
+      overToleranceDelta: qtyRes.overToleranceDelta,
       ELIKZ: elikz,
       STATUS_MIGO: statusMigo,
       STATUS_MIRO: statusMiro,
@@ -884,6 +1114,7 @@ export function sanitizeHydratedFupRows(rows: FupItemRow[]): FupItemRow[] {
       FUP_CAPATAZIA_PROCESSO:
         parseNumber(item.FUP_CAPATAZIA_PROCESSO) || parseNumber(matchedProc.CAPATAZIA),
       processos,
+      detalhesFiscais,
     };
   });
 }

@@ -5,7 +5,7 @@ import type {
   ShipmentOverrides,
   ShipmentProcessRow,
 } from '../types/comex';
-import { formatCurrency, formatNumber } from '../utils/sapParser';
+import { formatCurrency, formatNumber, getItemQtyProfile } from '../utils/sapParser';
 import { exportShipmentsWorkbook } from '../utils/exportReports';
 import { StatusBadge, getChannelTone, getShipmentStatusTone } from './StatusBadge';
 import { useI18n } from '../i18n/I18nContext';
@@ -578,49 +578,122 @@ export const ShipmentsWorkbench: React.FC<ShipmentsWorkbenchProps> = ({
               </button>
             </div>
 
-            {/* PO Items inside this Process */}
-            <div>
-              <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300 mb-2">
-                {fmt(tr.shipments.linkedPoItems, { count: activeProcess.items.length })}
-              </h4>
-              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-hidden">
+            {/* PO Items inside this Process — Qtd PO vs Qtd DI (Declarada) vs Qtd Recebida (MIGO) */}
+            <div className="space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h4 className="text-xs font-semibold text-slate-700 dark:text-slate-300">
+                  {fmt(tr.shipments.linkedPoItems, { count: activeProcess.items.length })}
+                </h4>
+                <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono tabular-nums">
+                  <span className="px-2 py-0.5 rounded-md bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700">
+                    Qtd PO: <strong>{formatNumber(activeProcess.totalPoOrderedQty ?? 0, 0)}</strong>
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md border ${
+                      activeProcess.hasDiQtySource
+                        ? 'bg-cyan-500/15 text-cyan-800 dark:text-cyan-200 border-cyan-500/35 font-bold'
+                        : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700'
+                    }`}
+                  >
+                    Qtd DI: <strong>{formatNumber(activeProcess.totalDiDeclaredQty ?? 0, 0)}</strong>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-md bg-emerald-500/12 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30 font-bold">
+                    Qtd Efetiva:{' '}
+                    <strong>
+                      {formatNumber(activeProcess.totalEffectiveShipmentQty ?? 0, 0)}{' '}
+                      {activeProcess.primaryUnit || 'UND'}
+                    </strong>
+                  </span>
+                  {(activeProcess.totalOverToleranceDelta ?? 0) !== 0 && (
+                    <span className="px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/35 font-bold">
+                      {(activeProcess.totalOverToleranceDelta ?? 0) > 0 ? '+' : ''}
+                      {formatNumber(activeProcess.totalOverToleranceDelta ?? 0, 0)} tol. UEBTO
+                    </span>
+                  )}
+                </div>
+              </div>
+              <div className="border border-slate-200 dark:border-slate-800 rounded-lg overflow-x-auto">
                 <table className="w-full text-left text-xs">
-                  <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                  <thead className="bg-slate-50 dark:bg-slate-950/60 text-slate-500 dark:text-slate-400 border-b border-slate-200 dark:border-slate-800 whitespace-nowrap">
                     <tr>
-                      <th className="py-2 px-3">{tr.shipments.poItemCol}</th>
-                      <th className="py-2 px-3">ELEMENTO PEP</th>
-                      <th className="py-2 px-3">{tr.shipments.materialCol}</th>
-                      <th className="py-2 px-3">{tr.shipments.ncmCol}</th>
-                      <th className="py-2 px-3 text-right">{tr.shipments.qtyCol}</th>
-                      <th className="py-2 px-3 text-right">{tr.shipments.netValueCol}</th>
+                      <th className="py-2 px-2.5">{tr.shipments.poItemCol}</th>
+                      <th className="py-2 px-2.5">ELEMENTO PEP</th>
+                      <th className="py-2 px-2.5">{tr.shipments.materialCol}</th>
+                      <th className="py-2 px-2.5">{tr.shipments.ncmCol}</th>
+                      <th className="py-2 px-2.5 text-right">Qtd PO</th>
+                      <th className="py-2 px-2.5 text-right">Qtd DI (Declarada)</th>
+                      <th className="py-2 px-2.5 text-right">Qtd Recebida (MIGO)</th>
+                      <th className="py-2 px-2.5 text-right">Qtd Efetiva</th>
+                      <th className="py-2 px-2.5 text-right">{tr.shipments.netValueCol}</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                     {activeProcess.items.map((it) => {
-                      const itemPep = it.ELEMENTO_PEP || it.projectCode || it.ELEMENTO_PEP_INTERNO || 'SEM ELEMENTO PEP';
+                      const itemPep =
+                        it.ELEMENTO_PEP || it.projectCode || it.ELEMENTO_PEP_INTERNO || 'SEM ELEMENTO PEP';
                       const itemPepDesc = it.DESCRICAO_ELEMENTO_PEP || it.projectDescription || '';
+                      const qty = getItemQtyProfile(it);
+                      const isDi = qty.qtySource === 'DI';
                       return (
                         <tr key={it.id}>
-                          <td className="py-2 px-3 font-mono">{it.PEDIDO}/{it.ITEM_PEDIDO}</td>
-                          <td className="py-2 px-3">
+                          <td className="py-2 px-2.5 font-mono whitespace-nowrap">
+                            {it.PEDIDO}/{it.ITEM_PEDIDO}
+                          </td>
+                          <td className="py-2 px-2.5">
                             <span className="inline-flex items-center px-1.5 py-0.5 rounded font-mono font-bold text-[10px] bg-indigo-500/12 text-indigo-700 dark:bg-indigo-500/20 dark:text-indigo-300 border border-indigo-500/25">
                               {itemPep}
                             </span>
                             {itemPepDesc && itemPepDesc !== itemPep && (
-                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
+                              <div className="text-[10px] text-slate-500 dark:text-slate-400 truncate max-w-[130px]">
                                 {itemPepDesc}
                               </div>
                             )}
                           </td>
-                          <td className="py-2 px-3">
+                          <td className="py-2 px-2.5">
                             <div className="font-mono text-[11px] text-slate-500">{it.MATERIAL}</div>
                             <div className="text-slate-900 dark:text-slate-100">{it.DESCRICAO_MATERIAL}</div>
                           </td>
-                          <td className="py-2 px-3 font-mono">{it.FUP_NCMS}</td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
-                            {formatNumber(it.QUANTIDADE_PEDIDA, 0)} {it.UNIDADE}
+                          <td className="py-2 px-2.5 font-mono whitespace-nowrap">{it.FUP_NCMS}</td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums text-slate-600 dark:text-slate-400 whitespace-nowrap">
+                            {formatNumber(qty.poOrderedQty, 0)} {it.UNIDADE}
                           </td>
-                          <td className="py-2 px-3 text-right font-mono tabular-nums">
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                            {qty.diDeclaredQty > 0 ? (
+                              <div className="inline-flex flex-col items-end">
+                                <span className="font-bold text-cyan-700 dark:text-cyan-300">
+                                  {formatNumber(qty.diDeclaredQty, 0)} {it.UNIDADE}
+                                </span>
+                                {qty.overToleranceDelta !== 0 && (
+                                  <span className="text-[9.5px] font-semibold px-1 py-0.2 rounded bg-cyan-500/15 text-cyan-800 dark:text-cyan-200 border border-cyan-500/30">
+                                    {qty.overToleranceDelta > 0 ? '+' : ''}
+                                    {formatNumber(qty.overToleranceDelta, 0)} tol. DI
+                                  </span>
+                                )}
+                              </div>
+                            ) : (
+                              <span className="text-slate-400">—</span>
+                            )}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
+                            {formatNumber(qty.receivedNetQty, 0)} {it.UNIDADE}
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
+                            <div className="inline-flex items-center justify-end gap-1">
+                              <span
+                                className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold border ${
+                                  isDi
+                                    ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/35'
+                                    : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+                                }`}
+                              >
+                                {qty.qtySource}
+                              </span>
+                              <span className="font-bold text-slate-900 dark:text-white">
+                                {formatNumber(qty.effectiveShipmentQty, 0)} {it.UNIDADE}
+                              </span>
+                            </div>
+                          </td>
+                          <td className="py-2 px-2.5 text-right font-mono tabular-nums whitespace-nowrap">
                             {formatCurrency(it.VALOR_LIQUIDO, it.MOEDA)}
                           </td>
                         </tr>

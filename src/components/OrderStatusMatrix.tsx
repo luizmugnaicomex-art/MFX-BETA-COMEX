@@ -751,9 +751,19 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                               const isCellMigoReceived =
                                 !pendingOnly &&
                                 Boolean(mat.receivedCells?.[col.key] || col.isMigoReceived);
+                              const cellSource = mat.qtySources?.[col.key];
+                              const isDiSource = cellSource === 'DI';
+                              const cellOverTol = mat.overToleranceByCol?.[col.key] || 0;
+                              const cellPoQty = mat.poOrderedByCol?.[col.key] || 0;
+                              const cellDiQty = mat.diDeclaredByCol?.[col.key] || 0;
                               return (
                                 <td
                                   key={col.key}
+                                  title={
+                                    qty > 0 && isDiSource
+                                      ? `Qtd Declarada na DI (FUP_QUANTIDADE_DI): ${formatNumber(cellDiQty || qty, 0)} vs Qtd PO (MENGE): ${formatNumber(cellPoQty, 0)}${cellOverTol !== 0 ? ` (${cellOverTol > 0 ? '+' : ''}${formatNumber(cellOverTol, 0)} tol. UEBTO)` : ''}`
+                                      : undefined
+                                  }
                                   className={`py-2 px-3 text-right font-mono tabular-nums border-r border-slate-100 dark:border-slate-800 ${
                                     qty > 0
                                       ? isCellMigoReceived
@@ -763,11 +773,24 @@ export const OrderStatusMatrix: React.FC<OrderStatusMatrixProps> = ({
                                   }`}
                                 >
                                   {qty > 0 ? (
-                                    <div className="inline-flex items-center justify-end gap-1">
-                                      <span>{formatNumber(qty, 0)}</span>
-                                      {isCellMigoReceived && (
-                                        <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
-                                          MIGO OK
+                                    <div className="inline-flex flex-col items-end gap-0.5">
+                                      <div className="inline-flex items-center justify-end gap-1">
+                                        {isDiSource && (
+                                          <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/35">
+                                            DI
+                                          </span>
+                                        )}
+                                        <span>{formatNumber(qty, 0)}</span>
+                                        {isCellMigoReceived && (
+                                          <span className="px-1 py-0.2 rounded text-[8.5px] font-bold bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30">
+                                            MIGO OK
+                                          </span>
+                                        )}
+                                      </div>
+                                      {isDiSource && cellOverTol !== 0 && (
+                                        <span className="text-[9px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                          {cellOverTol > 0 ? '+' : ''}
+                                          {formatNumber(cellOverTol, 0)} vs PO ({formatNumber(cellPoQty, 0)})
                                         </span>
                                       )}
                                     </div>

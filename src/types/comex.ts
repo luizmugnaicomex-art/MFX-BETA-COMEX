@@ -92,8 +92,12 @@ export interface ProcessDetailJson {
   NOME_FORNECEDOR?: string;
 }
 
+export type EffectiveQtySource = 'DI' | 'PO';
+
 export interface FiscalDetailJson {
   NCM?: string;
+  QUANTIDADE_DI?: number | string;
+  FUP_QUANTIDADE_DI?: number | string;
   II?: number;
   IPI?: number;
   PIS?: number;
@@ -156,6 +160,13 @@ export interface FupItemRow {
   QUANTIDADE_PEDIDA: number;
   QUANTIDADE_RECEBIDA_LIQUIDA: number;
   QUANTIDADE_PENDENTE: number;
+  poOrderedQty: number;
+  diDeclaredQty: number;
+  receivedNetQty: number;
+  effectiveShipmentQty: number;
+  effectivePendingQty: number;
+  qtySource: EffectiveQtySource;
+  overToleranceDelta: number;
   PERCENTUAL_RECEBIMENTO: number;
   DATA_PROGRAMACAO_FORNECIMENTO: string;
   DATA_ENTREGA_PREVISTA: string;
@@ -371,6 +382,14 @@ export interface ShipmentProcessRow {
   pctCostCif: number;
   pctCostFob: number;
   status: ShipmentOperationalStatus;
+  // Aggregated DI vs PO quantities
+  totalEffectiveShipmentQty?: number;
+  totalPoOrderedQty?: number;
+  totalDiDeclaredQty?: number;
+  totalReceivedMigoQty?: number;
+  totalOverToleranceDelta?: number;
+  primaryUnit?: string;
+  hasDiQtySource?: boolean;
   // Linked items
   items: FupItemRow[];
 }
@@ -414,6 +433,10 @@ export interface MatrixMaterialRow {
   elementoPepCode: string;
   quantities: Record<string, number>;
   receivedCells?: Record<string, boolean>;
+  qtySources?: Record<string, EffectiveQtySource>;
+  poOrderedByCol?: Record<string, number>;
+  diDeclaredByCol?: Record<string, number>;
+  overToleranceByCol?: Record<string, number>;
   qtdAcDefault: number;
   acNumber: string;
 }
@@ -1396,7 +1419,12 @@ export interface WeeklyDeliveryLineItem {
   materialDescEn: string;
   ncm: string;
   orderedQty: number;
+  diDeclaredQty?: number;
   receivedQty: number;
+  effectiveShipmentQty?: number;
+  effectivePendingQty?: number;
+  qtySource?: EffectiveQtySource;
+  overToleranceDelta?: number;
   openOrIncomingQty: number;
   unit: string;
   currency: string;
@@ -1469,6 +1497,8 @@ export interface WeeklyDeliveryTaskCard {
   primaryMaterialDesc: string;
   primaryMaterialCode: string;
   totalNetValueUsdApprox: number;
+  hasDiDeclaredQty?: boolean;
+  totalOverToleranceDelta?: number;
   lineItems: WeeklyDeliveryLineItem[];
 }
 
@@ -1571,6 +1601,10 @@ export interface ImportTaxLineItem {
   isReceivedMigo: boolean;
   pendingQty: number;
   orderedQty: number;
+  diDeclaredQty?: number;
+  effectiveShipmentQty?: number;
+  qtySource?: EffectiveQtySource;
+  overToleranceDelta?: number;
   unit: string;
   currency: string;
   fobOriginal: number;

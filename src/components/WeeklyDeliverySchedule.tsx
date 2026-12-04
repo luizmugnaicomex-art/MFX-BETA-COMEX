@@ -813,9 +813,22 @@ export const WeeklyDeliverySchedule: React.FC<WeeklyDeliveryScheduleProps> = ({
                     </button>
 
                     <div className="flex items-center justify-between gap-2 px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200/80 dark:border-slate-800 text-[11px]">
-                      <span className="font-mono font-bold text-slate-900 dark:text-white">
-                        {card.formattedQtySummary}
-                      </span>
+                      <div className="inline-flex items-center gap-1.5">
+                        <span className="font-mono font-bold text-slate-900 dark:text-white">
+                          {card.formattedQtySummary}
+                        </span>
+                        {card.hasDiDeclaredQty && (
+                          <span
+                            className="px-1.5 py-0.2 rounded text-[9.5px] font-mono font-bold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/35"
+                            title="Quantidade declarada na DI (FUP_QUANTIDADE_DI)"
+                          >
+                            Qtd DI
+                            {(card.totalOverToleranceDelta || 0) !== 0
+                              ? ` (${(card.totalOverToleranceDelta || 0) > 0 ? '+' : ''}${card.totalOverToleranceDelta})`
+                              : ''}
+                          </span>
+                        )}
+                      </div>
                       <span className="text-slate-500 dark:text-slate-400 truncate max-w-[140px]">
                         {card.primaryMaterialDesc}
                       </span>
@@ -1008,10 +1021,23 @@ export const WeeklyDeliverySchedule: React.FC<WeeklyDeliveryScheduleProps> = ({
                           <div
                             className={`rounded-lg border p-2 ${styles.qtyBox} space-y-0.5`}
                           >
-                            <div className="flex items-center justify-between gap-1.5">
-                              <span className="font-mono tabular-nums text-xs font-extrabold">
-                                {card.formattedQtySummary}
-                              </span>
+                            <div className="flex items-center justify-between gap-1.5 flex-wrap">
+                              <div className="inline-flex items-center gap-1.5">
+                                <span className="font-mono tabular-nums text-xs font-extrabold">
+                                  {card.formattedQtySummary}
+                                </span>
+                                {card.hasDiDeclaredQty && (
+                                  <span
+                                    className="px-1.5 py-0.2 rounded text-[9.5px] font-mono font-bold bg-cyan-500/20 text-cyan-800 dark:text-cyan-200 border border-cyan-500/40"
+                                    title="Quantidade declarada na DI (FUP_QUANTIDADE_DI)"
+                                  >
+                                    Qtd DI
+                                    {(card.totalOverToleranceDelta || 0) !== 0
+                                      ? ` (${(card.totalOverToleranceDelta || 0) > 0 ? '+' : ''}${card.totalOverToleranceDelta})`
+                                      : ''}
+                                  </span>
+                                )}
+                              </div>
                               {card.terminal && card.terminal !== '-' && (
                                 <span className="text-[10px] font-semibold opacity-80 truncate">
                                   {card.terminal}
@@ -1324,9 +1350,16 @@ export const WeeklyDeliverySchedule: React.FC<WeeklyDeliveryScheduleProps> = ({
                   <span className="text-[10px] font-semibold text-slate-400 uppercase block">
                     Qtd Total Programada
                   </span>
-                  <span className="font-mono text-xs font-extrabold text-emerald-700 dark:text-emerald-300">
-                    {selectedCard.formattedQtySummary}
-                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap">
+                    <span className="font-mono text-xs font-extrabold text-emerald-700 dark:text-emerald-300">
+                      {selectedCard.formattedQtySummary}
+                    </span>
+                    {selectedCard.hasDiDeclaredQty && (
+                      <span className="px-1.5 py-0.2 rounded text-[9.5px] font-mono font-bold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/35">
+                        Qtd DI
+                      </span>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -1456,8 +1489,24 @@ export const WeeklyDeliverySchedule: React.FC<WeeklyDeliveryScheduleProps> = ({
                             {li.ncm}
                           </td>
                           <td className="py-2 px-3 text-right font-mono tabular-nums font-bold text-emerald-700 dark:text-emerald-300 whitespace-nowrap">
-                            {li.openOrIncomingQty.toLocaleString('pt-BR')}{' '}
-                            {li.unit}
+                            <div className="inline-flex flex-col items-end gap-0.5">
+                              <div className="inline-flex items-center gap-1">
+                                {li.qtySource === 'DI' && (
+                                  <span className="px-1.5 py-0.2 rounded text-[9.5px] font-bold bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border border-cyan-500/35">
+                                    Qtd DI
+                                  </span>
+                                )}
+                                <span>
+                                  {li.openOrIncomingQty.toLocaleString('pt-BR')} {li.unit}
+                                </span>
+                              </div>
+                              {li.qtySource === 'DI' && (li.overToleranceDelta || 0) !== 0 && (
+                                <span className="text-[10px] font-semibold text-cyan-700 dark:text-cyan-300">
+                                  {(li.overToleranceDelta || 0) > 0 ? '+' : ''}
+                                  {li.overToleranceDelta} vs PO ({li.orderedQty})
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="py-2 px-3 text-[11px] font-semibold text-slate-600 dark:text-slate-300">
                             {li.statusMigo}

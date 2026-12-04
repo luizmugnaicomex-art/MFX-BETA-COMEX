@@ -33,7 +33,7 @@ import {
   isDrawbackExpectedNcm,
 } from '../utils/comexEngine';
 import { exportPendingOrdersExcel } from '../utils/exportReports';
-import { formatCurrency, formatDateBr, formatNumber } from '../utils/sapParser';
+import { formatCurrency, formatDateBr, formatNumber, getItemQtyProfile } from '../utils/sapParser';
 import {
   CHART_TOOLTIP_ITEM_STYLE,
   CHART_TOOLTIP_LABEL_STYLE,
@@ -121,7 +121,7 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
   const openPoItems = useMemo(
     () =>
       nonDeletedItems
-        .filter((i) => i.QUANTIDADE_PENDENTE > 0)
+        .filter((i) => getItemQtyProfile(i).effectivePendingQty > 0)
         .sort((a, b) => b.DIAS_ATRASO_ENTREGA - a.DIAS_ATRASO_ENTREGA),
     [nonDeletedItems]
   );
@@ -146,12 +146,15 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
 
   const openPoChartData = useMemo(
     () =>
-      displayedAuditItems.slice(0, 8).map((i) => ({
-        name: `${i.PEDIDO}`,
-        supplier: i.NOME_FORNECEDOR.split(' ')[0],
-        pending: i.QUANTIDADE_PENDENTE > 0 ? i.QUANTIDADE_PENDENTE : i.QUANTIDADE_PEDIDA,
-        delayed: i.DIAS_ATRASO_ENTREGA > 0,
-      })),
+      displayedAuditItems.slice(0, 8).map((i) => {
+        const qty = getItemQtyProfile(i);
+        return {
+          name: `${i.PEDIDO}`,
+          supplier: i.NOME_FORNECEDOR.split(' ')[0],
+          pending: qty.effectivePendingQty > 0 ? qty.effectivePendingQty : qty.effectiveShipmentQty,
+          delayed: i.DIAS_ATRASO_ENTREGA > 0,
+        };
+      }),
     [displayedAuditItems]
   );
 
@@ -1033,7 +1036,7 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colNcm}</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colMaterialDesc}</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colSupplier}</th>
-                    <th className="py-2.5 px-2 font-medium text-right">{tr.executive.colOpenQty}</th>
+                    <th className="py-2.5 px-2 font-medium text-right">Qtd Efetiva (DI / PO)</th>
                     <th className="py-2.5 px-2 font-medium">SAP Receipt &amp; Ghost Order Audit (MIGO / MIRO / DI)</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colEindtDelay}</th>
                     <th className="py-2.5 px-2 font-medium">{tr.executive.colStatus}</th>
@@ -1110,12 +1113,50 @@ export const ExecutivePanel: React.FC<ExecutivePanelProps> = ({
                           {item.NOME_FORNECEDOR}
                         </td>
                         <td className="py-2.5 px-2 text-right font-mono tabular-nums whitespace-nowrap">
-                          <div className="font-bold text-slate-900 dark:text-white">
-                            {formatNumber(item.QUANTIDADE_PENDENTE, 0)} {item.UNIDADE}
-                          </div>
-                          <div className="text-[10px] text-slate-500 dark:text-slate-400">
-                            Rec: {formatNumber(item.QUANTIDADE_RECEBIDA_LIQUIDA, 0)} / {formatNumber(item.QUANTIDADE_PEDIDA, 0)}
-                          </div>
+                          {(() => {
+                            const qty = getItemQtyProfile(item);
+                            const displayQty =
+                              qty.effectivePendingQty > 0
+                                ? qty.effectivePendingQty
+                                : qty.effectiveShipmentQty;
+                            const isDi = qty.qtySource === 'DI';
+                            return (
+                              <div className="space-y-0.5">
+                                <div className="inline-flex items-center justify-end gap-1.5">
+                                  <span
+                                    className={`px-1.5 py-0.2 rounded text-[9.5px] font-bold border ${
+                                      isDi
+                                        ? 'bg-cyan-500/15 text-cyan-700 dark:text-cyan-300 border-cyan-500/35'
+                                        : 'bg-slate-200/80 dark:bg-slate-800 text-slate-600 dark:text-slate-400 border-slate-300 dark:border-slate-700'
+                                    }`}
+                                    title={
+                                      isDi
+                                        ? `Quantidade declarada na DI (FUP_QUANTIDADE_DI = ${formatNumber(qty.diDeclaredQty, 0)})`
+                                        : `Quantidade do Pedido PO (MENGE = ${formatNumber(qty.poOrderedQty, 0)})`
+                                    }
+                                  >
+                                    {qty.qtySource}
+                                  </span>
+                                  <span className="font-bold text-slate-900 dark:text-white">
+                                    {formatNumber(displayQty, 0)} {item.UNIDADE}
+                                  </span>
+                                </div>
+                                <div className="text-[10px] text-slate-500 dark:text-slate-400">
+                                  Rec: {formatNumber(qty.receivedNetQty, 0)} / Efetiva:{' '}
+                                  {formatNumber(qty.effectiveShipmentQty, 0)}
+                                </div>
+                                {qty.overToleranceDelta !== 0 && (
+                                  <div
+                                    className="text-[10px] font-semibold text-cyan-700 dark:text-cyan-300"
+                                    title={`Tolerância UEBTO / Variação DI vs PO: DI ${formatNumber(qty.diDeclaredQty, 0)} vs PO ${formatNumber(qty.poOrderedQty, 0)}`}
+                                  >
+                                    {qty.overToleranceDelta > 0 ? '+' : ''}
+                                    {formatNumber(qty.overToleranceDelta, 0)} vs PO ({formatNumber(qty.poOrderedQty, 0)})
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })()}
                         </td>
                         <td className="py-2.5 px-2 min-w-[250px]">
                           {/* Primary auditReceiptStatus Badge */}

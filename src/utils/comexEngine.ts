@@ -80,6 +80,7 @@ import {
   daysBetween,
   formatAtoConcessorio,
   formatDateBr,
+  getItemQtyProfile,
   parseNumber,
   stripLeadingZeros,
 } from './sapParser';
@@ -347,14 +348,25 @@ export function computeExecutiveKpis(
   const nonDeleted = items.filter(
     (i) => i.LOEKZ !== 'L' && i.STATUS_PRAZO_ENTREGA !== 'ITEM EXCLUIDO'
   );
-  const activePos = new Set(nonDeleted.filter((i) => i.QUANTIDADE_PENDENTE > 0).map((i) => i.PEDIDO));
-  const openItems = nonDeleted.filter((i) => i.QUANTIDADE_PENDENTE > 0);
-  const totalOpenQty = openItems.reduce((sum, i) => sum + i.QUANTIDADE_PENDENTE, 0);
+  const openItems = nonDeleted.filter((i) => getItemQtyProfile(i).effectivePendingQty > 0);
+  const activePos = new Set(openItems.map((i) => i.PEDIDO));
+  const totalOpenQty = openItems.reduce(
+    (sum, i) => sum + getItemQtyProfile(i).effectivePendingQty,
+    0
+  );
 
   const openValueByCurrency: Record<string, number> = {};
   for (const item of openItems) {
-    const ratio = item.QUANTIDADE_PEDIDA > 0 ? item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA : 1;
-    const openVal = item.VALOR_LIQUIDO * ratio;
+    const qty = getItemQtyProfile(item);
+    const baseOrigVal =
+      qty.qtySource === 'DI' && item.PRECO_UNITARIO > 0
+        ? qty.effectiveShipmentQty * item.PRECO_UNITARIO
+        : item.VALOR_LIQUIDO;
+    const ratio =
+      qty.effectiveShipmentQty > 0
+        ? Math.min(1, qty.effectivePendingQty / qty.effectiveShipmentQty)
+        : 1;
+    const openVal = baseOrigVal * ratio;
     const curr = item.MOEDA || 'USD';
     openValueByCurrency[curr] = (openValueByCurrency[curr] || 0) + openVal;
   }
@@ -436,9 +448,13 @@ export function computeExecutiveKpis(
       missingAcAlert: false,
       acNumbers: new Set<string>(),
     };
+    const qty = getItemQtyProfile(item);
     curr.itemCount += 1;
-    curr.openQty += Math.max(0, item.QUANTIDADE_PENDENTE);
-    curr.totalValue += item.VALOR_LIQUIDO;
+    curr.openQty += qty.effectivePendingQty;
+    curr.totalValue +=
+      qty.qtySource === 'DI' && item.PRECO_UNITARIO > 0
+        ? qty.effectiveShipmentQty * item.PRECO_UNITARIO
+        : item.VALOR_LIQUIDO;
     if (item.FUP_ATO_CONCESSORIO) {
       curr.hasDrawbackCount += 1;
       for (const acToken of item.FUP_ATO_CONCESSORIO.split(',')) {
@@ -519,21 +535,29 @@ export function computeExecutiveKpis(
       entry.projectDisplayLabel = `${pepCode} — ${pepDesc}`;
     }
     if (item.PEDIDO) entry.poSet.add(item.PEDIDO);
-    const openItemQty = Math.max(0, item.QUANTIDADE_PENDENTE);
+    const qty = getItemQtyProfile(item);
+    const openItemQty = qty.effectivePendingQty;
     entry.openQty += openItemQty;
     if (openItemQty > 0) {
-      const ratio = item.QUANTIDADE_PEDIDA > 0 ? openItemQty / item.QUANTIDADE_PEDIDA : 1;
-      const openVal = item.VALOR_LIQUIDO * ratio;
+      const baseOrigVal =
+        qty.qtySource === 'DI' && item.PRECO_UNITARIO > 0
+          ? qty.effectiveShipmentQty * item.PRECO_UNITARIO
+          : item.VALOR_LIQUIDO;
+      const ratio =
+        qty.effectiveShipmentQty > 0
+          ? Math.min(1, openItemQty / qty.effectiveShipmentQty)
+          : 1;
+      const openVal = baseOrigVal * ratio;
       const curr = item.MOEDA || 'USD';
       entry.openValueByCurrency[curr] = (entry.openValueByCurrency[curr] || 0) + openVal;
     }
-    entry.totalOrdered += item.QUANTIDADE_PEDIDA;
-    entry.receivedQty += item.QUANTIDADE_RECEBIDA_LIQUIDA;
-    const isInTransit = Boolean(item.ULTIMO_PROCESSO_IMPORTACAO) && item.QUANTIDADE_PENDENTE > 0;
+    entry.totalOrdered += qty.effectiveShipmentQty;
+    entry.receivedQty += qty.receivedNetQty;
+    const isInTransit = Boolean(item.ULTIMO_PROCESSO_IMPORTACAO) && openItemQty > 0;
     if (isInTransit) {
-      entry.inTransitQty += item.QUANTIDADE_PENDENTE;
+      entry.inTransitQty += openItemQty;
     } else {
-      entry.pendingShipmentQty += item.QUANTIDADE_PENDENTE;
+      entry.pendingShipmentQty += openItemQty;
     }
     const itemRate =
       item.MOEDA === 'BRL'
@@ -592,7 +616,11 @@ export function computeExecutiveKpis(
         : item.MOEDA === 'EUR'
           ? item.FUP_TAXA_EURO_PROCESSO || 6.12
           : item.FUP_TAXA_DOLAR_PROCESSO || 5.65;
-    const ratio = item.QUANTIDADE_PEDIDA > 0 ? item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA : 1;
+    const qty = getItemQtyProfile(item);
+    const ratio =
+      qty.effectiveShipmentQty > 0
+        ? Math.min(1, qty.effectivePendingQty / qty.effectiveShipmentQty)
+        : 1;
     const fobBrl =
       item.FUP_VALOR_MERCADORIA > 0
         ? item.FUP_VALOR_MERCADORIA * ratio
@@ -856,7 +884,13 @@ export function buildShipmentProcesses(
       6.12;
     const ptax = currency === 'BRL' ? 1 : currency === 'EUR' ? taxaEur : taxaUsd;
 
-    const invoiceValue = groupItems.reduce((s, i) => s + i.VALOR_LIQUIDO, 0);
+    const invoiceValue = groupItems.reduce((s, i) => {
+      const qty = getItemQtyProfile(i);
+      if (i.FUP_VALOR_MERCADORIA <= 0 && qty.qtySource === 'DI' && i.PRECO_UNITARIO > 0) {
+        return s + qty.effectiveShipmentQty * i.PRECO_UNITARIO;
+      }
+      return s + i.VALOR_LIQUIDO;
+    }, 0);
     const brlMercSum = groupItems.reduce((s, i) => s + i.FUP_VALOR_MERCADORIA, 0);
     const maxProcFob = Math.max(
       ...groupItems.map((i) => i.FUP_VALOR_FOB_REAIS_PROCESSO),
@@ -865,6 +899,23 @@ export function buildShipmentProcesses(
     );
     const brlFob = brlMercSum > 0 ? brlMercSum : maxProcFob > 0 ? maxProcFob : invoiceValue * ptax;
     const usdFob = currency === 'USD' ? invoiceValue : brlFob / taxaUsd;
+
+    let totalEffectiveShipmentQty = 0;
+    let totalPoOrderedQty = 0;
+    let totalDiDeclaredQty = 0;
+    let totalReceivedMigoQty = 0;
+    let totalOverToleranceDelta = 0;
+    let hasDiQtySource = false;
+    for (const gi of groupItems) {
+      const qty = getItemQtyProfile(gi);
+      totalEffectiveShipmentQty += qty.effectiveShipmentQty;
+      totalPoOrderedQty += qty.poOrderedQty;
+      totalDiDeclaredQty += qty.diDeclaredQty;
+      totalReceivedMigoQty += qty.receivedNetQty;
+      totalOverToleranceDelta += qty.overToleranceDelta;
+      if (qty.qtySource === 'DI') hasDiQtySource = true;
+    }
+    const primaryUnit = (primary.UNIDADE || 'UND').trim() || 'UND';
 
     const brlFrete = groupItems.reduce((s, i) => s + i.FUP_TOTAL_FRETE_FISCAL_ITEM, 0);
     const freightCost = ov.freightCost !== undefined ? ov.freightCost : ptax > 0 ? Math.round((brlFrete / ptax) * 100) / 100 : 0;
@@ -1114,6 +1165,13 @@ export function buildShipmentProcesses(
       pctCostCif,
       pctCostFob,
       status: effectiveStatus,
+      totalEffectiveShipmentQty,
+      totalPoOrderedQty,
+      totalDiDeclaredQty,
+      totalReceivedMigoQty,
+      totalOverToleranceDelta,
+      primaryUnit,
+      hasDiQtySource,
       items: groupItems,
     });
   }
@@ -1142,7 +1200,8 @@ export function isItemOrOrderReceived(
     | 'QUANTIDADE_RECEBIDA_LIQUIDA'
     | 'QUANTIDADE_PEDIDA'
     | 'QUANTIDADE_PENDENTE'
-  >
+  > &
+    Partial<Pick<FupItemRow, 'FUP_QUANTIDADE_DI' | 'diDeclaredQty' | 'effectiveShipmentQty' | 'effectivePendingQty'>>
 ): boolean {
   const statusMigo = (row.STATUS_MIGO || '').trim().toUpperCase();
   if (
@@ -1151,14 +1210,16 @@ export function isItemOrOrderReceived(
   ) {
     return true;
   }
+  const qtdDi = Number(row.diDeclaredQty ?? row.FUP_QUANTIDADE_DI) || 0;
   const qtdPedida = Number(row.QUANTIDADE_PEDIDA) || 0;
+  const targetQty = qtdDi > 0 ? qtdDi : qtdPedida;
   const qtdRecebida = Number(row.QUANTIDADE_RECEBIDA_LIQUIDA) || 0;
   const qtdPendente = Number(row.QUANTIDADE_PENDENTE) || 0;
 
-  if (qtdPedida > 0 && qtdRecebida >= qtdPedida) {
+  if (targetQty > 0 && qtdRecebida >= targetQty) {
     return true;
   }
-  if (qtdPendente <= 0 && qtdRecebida > 0) {
+  if (qtdPendente <= 0 && qtdRecebida > 0 && (qtdDi <= 0 || qtdRecebida >= qtdDi)) {
     return true;
   }
   return false;
@@ -1168,21 +1229,7 @@ export function getMatrixItemPendingQty(row: FupItemRow): number {
   if (isDeletedMatrixItem(row) || isItemOrOrderReceived(row)) {
     return 0;
   }
-  const qtdPedida = Number(row.QUANTIDADE_PEDIDA) || 0;
-  const qtdRecebida = Number(row.QUANTIDADE_RECEBIDA_LIQUIDA) || 0;
-  const qtdPendente = Number(row.QUANTIDADE_PENDENTE) || 0;
-  const statusMigo = (row.STATUS_MIGO || '').trim().toUpperCase();
-
-  if (statusMigo === 'RECEBIMENTO PARCIAL' && qtdPedida > qtdRecebida) {
-    return Math.max(0, qtdPedida - qtdRecebida);
-  }
-  if (qtdPendente > 0) {
-    return qtdPendente;
-  }
-  if (qtdPedida > qtdRecebida) {
-    return Math.max(0, qtdPedida - qtdRecebida);
-  }
-  return 0;
+  return getItemQtyProfile(row).effectivePendingQty;
 }
 
 export function buildOrderStatusMatrix(
@@ -1340,13 +1387,8 @@ export function buildOrderStatusMatrix(
     const { key, isBl, number, etdIso, etaIso, itemBl, itemNf } = getItemColKey(item);
     if (!number) continue;
 
-    const itemFullQty = isBl
-      ? item.FUP_QUANTIDADE_DI > 0
-        ? item.FUP_QUANTIDADE_DI
-        : item.QUANTIDADE_PEDIDA
-      : item.QUANTIDADE_PEDIDA > 0
-        ? item.QUANTIDADE_PEDIDA
-        : item.QUANTIDADE_PENDENTE;
+    const qty = getItemQtyProfile(item);
+    const itemFullQty = qty.effectiveShipmentQty > 0 ? qty.effectiveShipmentQty : itemPendingQty;
 
     const existing = colMap.get(key);
     const ov = isBl ? overridesMap[number] : overridesMap[item.PEDIDO];
@@ -1509,6 +1551,10 @@ export function buildOrderStatusMatrix(
         elementoPep: displayPep,
         elementoPepCode: rawPepCode || (pepCode !== 'SEM ELEMENTO PEP' ? pepCode : ''),
         quantities: {},
+        qtySources: {},
+        poOrderedByCol: {},
+        diDeclaredByCol: {},
+        overToleranceByCol: {},
         receivedCells: {},
         qtdAcDefault: 0,
         acNumber: item.FUP_ATO_CONCESSORIO,
@@ -1550,25 +1596,37 @@ export function buildOrderStatusMatrix(
       matRow.auditReceiptLabel = updatedAudit;
     }
 
-    const { key: colKey, isBl } = getItemColKey(item);
+    const { key: colKey } = getItemColKey(item);
+    const qty = getItemQtyProfile(item);
     const qtyForCol = pendingOnly
       ? itemPendingQty
-      : isBl
-        ? item.FUP_QUANTIDADE_DI > 0
-          ? item.FUP_QUANTIDADE_DI
-          : item.QUANTIDADE_PEDIDA
-        : item.QUANTIDADE_PEDIDA > 0
-          ? item.QUANTIDADE_PEDIDA
-          : item.QUANTIDADE_PENDENTE;
+      : qty.effectiveShipmentQty > 0
+        ? qty.effectiveShipmentQty
+        : itemPendingQty;
 
     matRow.quantities[colKey] = (matRow.quantities[colKey] || 0) + qtyForCol;
+    if (matRow.qtySources) {
+      if (qty.qtySource === 'DI' || !matRow.qtySources[colKey]) {
+        matRow.qtySources[colKey] = qty.qtySource;
+      }
+    }
+    if (matRow.poOrderedByCol) {
+      matRow.poOrderedByCol[colKey] = (matRow.poOrderedByCol[colKey] || 0) + qty.poOrderedQty;
+    }
+    if (matRow.diDeclaredByCol && qty.diDeclaredQty > 0) {
+      matRow.diDeclaredByCol[colKey] = (matRow.diDeclaredByCol[colKey] || 0) + qty.diDeclaredQty;
+    }
+    if (matRow.overToleranceByCol && qty.overToleranceDelta !== 0) {
+      matRow.overToleranceByCol[colKey] =
+        (matRow.overToleranceByCol[colKey] || 0) + qty.overToleranceDelta;
+    }
     if (matRow.receivedCells) {
       const prevCellReceived = matRow.receivedCells[colKey];
       matRow.receivedCells[colKey] =
         prevCellReceived === undefined ? itemReceived : prevCellReceived && itemReceived;
     }
     if (item.FUP_ATO_CONCESSORIO) {
-      matRow.qtdAcDefault += item.QUANTIDADE_PEDIDA;
+      matRow.qtdAcDefault += qty.effectiveShipmentQty;
       if (!matRow.acNumber) matRow.acNumber = item.FUP_ATO_CONCESSORIO;
     }
   }
@@ -6580,10 +6638,15 @@ export function buildFinancialCashFlowReport(
     const procRef = (item.ULTIMO_PROCESSO_IMPORTACAO || '').trim();
     if (!procRef) continue;
     const fxRate = resolveFxRate(item.MOEDA, item);
+    const qty = getItemQtyProfile(item);
+    const itemOrigMerch =
+      qty.qtySource === 'DI' && item.PRECO_UNITARIO > 0
+        ? qty.effectiveShipmentQty * item.PRECO_UNITARIO
+        : item.VALOR_LIQUIDO;
     const itemMerchBrl =
       !useCustomFx && item.FUP_VALOR_MERCADORIA > 0
         ? item.FUP_VALOR_MERCADORIA
-        : item.VALOR_LIQUIDO * fxRate;
+        : itemOrigMerch * fxRate;
     processTotalMerchBrlMap.set(
       procRef,
       (processTotalMerchBrlMap.get(procRef) || 0) + Math.max(0, itemMerchBrl)
@@ -6658,10 +6721,15 @@ export function buildFinancialCashFlowReport(
       );
       const procLogisticsShared = procArmazenagem + procAfrmm + procCapatazia;
 
+      const qty = getItemQtyProfile(item);
+      const itemOrigFull =
+        qty.qtySource === 'DI' && item.PRECO_UNITARIO > 0
+          ? qty.effectiveShipmentQty * item.PRECO_UNITARIO
+          : item.VALOR_LIQUIDO;
       const itemFullMerchBrl =
         !useCustomFx && item.FUP_VALOR_MERCADORIA > 0
           ? item.FUP_VALOR_MERCADORIA
-          : item.VALOR_LIQUIDO * fxRate;
+          : itemOrigFull * fxRate;
       const totalProcMerchBrl = processTotalMerchBrlMap.get(procRef) || itemFullMerchBrl;
       const shareRatio =
         totalProcMerchBrl > 0 ? itemFullMerchBrl / totalProcMerchBrl : 1;
@@ -6672,12 +6740,12 @@ export function buildFinancialCashFlowReport(
 
       // Determine unbilled merchandise balance vs posted MIRO balance so total cash flow never double-counts Bucket 1
       const pendingRatio =
-        item.QUANTIDADE_PEDIDA > 0 && item.QUANTIDADE_PENDENTE > 0
-          ? Math.min(1, item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA)
+        qty.effectiveShipmentQty > 0 && qty.effectivePendingQty > 0
+          ? Math.min(1, qty.effectivePendingQty / qty.effectiveShipmentQty)
           : 1;
       const shippedOrigFull =
-        item.VALOR_LIQUIDO > 0
-          ? item.VALOR_LIQUIDO * pendingRatio
+        itemOrigFull > 0
+          ? itemOrigFull * pendingRatio
           : item.FUP_VALOR_MERCADORIA > 0 && fxRate > 0
             ? (item.FUP_VALOR_MERCADORIA * pendingRatio) / fxRate
             : 0;
@@ -6750,9 +6818,9 @@ export function buildFinancialCashFlowReport(
         materialCode: item.MATERIAL || '-',
         materialDesc: item.DESCRICAO_MATERIAL || '-',
         pendingQty:
-          item.QUANTIDADE_PENDENTE > 0
-            ? item.QUANTIDADE_PENDENTE
-            : item.FUP_QUANTIDADE_DI || item.QUANTIDADE_PEDIDA,
+          qty.effectivePendingQty > 0
+            ? qty.effectivePendingQty
+            : qty.effectiveShipmentQty,
         unit: item.UNIDADE || 'UND',
         currency: unbilledMerchOrig > 0 ? currency : 'BRL',
         originalAmount:
@@ -6781,8 +6849,9 @@ export function buildFinancialCashFlowReport(
     } else {
       // Bucket 3 — Open POs Not Yet Shipped (POs ABERTOS - PREVISÃO FUTURA)
       const statusMigo = (item.STATUS_MIGO || '').trim().toUpperCase();
+      const qty = getItemQtyProfile(item);
       if (
-        item.QUANTIDADE_PENDENTE <= 0 ||
+        qty.effectivePendingQty <= 0 ||
         statusMigo === 'RECEBIDO' ||
         statusMigo === 'RECEBIDO ACIMA DO PEDIDO'
       ) {
@@ -6797,10 +6866,10 @@ export function buildFinancialCashFlowReport(
       const unitPrice =
         item.PRECO_UNITARIO > 0
           ? item.PRECO_UNITARIO
-          : item.QUANTIDADE_PEDIDA > 0
-            ? item.VALOR_LIQUIDO / item.QUANTIDADE_PEDIDA
+          : qty.poOrderedQty > 0
+            ? item.VALOR_LIQUIDO / qty.poOrderedQty
             : 0;
-      const openOrderOrig = round2(item.QUANTIDADE_PENDENTE * unitPrice);
+      const openOrderOrig = round2(qty.effectivePendingQty * unitPrice);
       const alreadyInBucket1Orig = unpaidMiroInfo ? unpaidMiroInfo.unpaidOrigSum : 0;
       const netOpenOrig = round2(Math.max(0, openOrderOrig - alreadyInBucket1Orig));
       if (netOpenOrig <= 0) continue;
@@ -6837,7 +6906,7 @@ export function buildFinancialCashFlowReport(
         pepDisplayLabel,
         materialCode: item.MATERIAL || '-',
         materialDesc: item.DESCRICAO_MATERIAL || '-',
-        pendingQty: item.QUANTIDADE_PENDENTE,
+        pendingQty: qty.effectivePendingQty,
         unit: item.UNIDADE || 'UND',
         currency,
         originalAmount: netOpenOrig,
@@ -7484,11 +7553,12 @@ export function buildWeeklyDeliverySchedule(
       }
 
       const rowIsReceived = isItemOrOrderReceived(row);
+      const qty = getItemQtyProfile(row);
       const openOrIncomingQty = rowIsReceived
-        ? row.QUANTIDADE_RECEBIDA_LIQUIDA || row.QUANTIDADE_PEDIDA
-        : row.QUANTIDADE_PENDENTE > 0
-          ? row.QUANTIDADE_PENDENTE
-          : row.FUP_QUANTIDADE_DI || row.QUANTIDADE_PEDIDA;
+        ? qty.effectiveShipmentQty || qty.receivedNetQty
+        : qty.effectivePendingQty > 0
+          ? qty.effectivePendingQty
+          : qty.effectiveShipmentQty;
 
       const unit = (row.UNIDADE || 'UND').trim().toUpperCase();
       unitTotals.set(unit, (unitTotals.get(unit) || 0) + openOrIncomingQty);
@@ -7501,12 +7571,16 @@ export function buildWeeklyDeliverySchedule(
       }
 
       const curr = (row.MOEDA || 'USD').toUpperCase();
+      const rowNetVal =
+        qty.qtySource === 'DI' && row.PRECO_UNITARIO > 0
+          ? qty.effectiveShipmentQty * row.PRECO_UNITARIO
+          : row.VALOR_LIQUIDO;
       const approxUsd =
         curr === 'BRL'
-          ? row.VALOR_LIQUIDO / (row.FUP_TAXA_DOLAR_PROCESSO || 5.75)
+          ? rowNetVal / (row.FUP_TAXA_DOLAR_PROCESSO || 5.75)
           : curr === 'EUR'
-            ? row.VALOR_LIQUIDO * 1.08
-            : row.VALOR_LIQUIDO;
+            ? rowNetVal * 1.08
+            : rowNetVal;
       totalNetValueUsdApprox += approxUsd;
 
       return {
@@ -7517,12 +7591,17 @@ export function buildWeeklyDeliverySchedule(
         materialDesc: row.DESCRICAO_MATERIAL || row.DESCRICAO_MATERIAL_INGLES || '-',
         materialDescEn: row.DESCRICAO_MATERIAL_INGLES || '-',
         ncm: row.FUP_NCMS || 'SEM NCM',
-        orderedQty: row.QUANTIDADE_PEDIDA,
-        receivedQty: row.QUANTIDADE_RECEBIDA_LIQUIDA,
+        orderedQty: qty.poOrderedQty,
+        diDeclaredQty: qty.diDeclaredQty,
+        receivedQty: qty.receivedNetQty,
         openOrIncomingQty,
+        effectiveShipmentQty: qty.effectiveShipmentQty,
+        effectivePendingQty: qty.effectivePendingQty,
+        qtySource: qty.qtySource,
+        overToleranceDelta: qty.overToleranceDelta,
         unit,
         currency: row.MOEDA || 'USD',
-        netValue: row.VALOR_LIQUIDO,
+        netValue: rowNetVal,
         elementoPep: pepCode,
         pepDisplayLabel: pepLabel,
         atoConcessorio: row.FUP_ATO_CONCESSORIO || '',
@@ -7799,6 +7878,11 @@ export function buildWeeklyDeliverySchedule(
       totalIncomingQtyPrimary,
       qtyBreakdownByUnit,
       formattedQtySummary,
+      hasDiDeclaredQty: lineItems.some((li) => li.qtySource === 'DI'),
+      totalOverToleranceDelta: lineItems.reduce(
+        (sum, li) => sum + (li.overToleranceDelta || 0),
+        0
+      ),
       primaryMaterialDesc: topLine?.materialDesc || '-',
       primaryMaterialCode: topLine?.materialCode || '-',
       totalNetValueUsdApprox: Math.round(totalNetValueUsdApprox * 100) / 100,
@@ -8426,9 +8510,10 @@ export function buildEstimatedImportTaxesReport(
     additionGroupCounts.set(additionKey, (additionGroupCounts.get(additionKey) || 0) + 1);
 
     if (procRef) {
+      const qty = getItemQtyProfile(item);
       const itemFobOrig =
-        item.QUANTIDADE_PENDENTE > 0 && item.PRECO_UNITARIO > 0
-          ? item.QUANTIDADE_PENDENTE * item.PRECO_UNITARIO
+        item.PRECO_UNITARIO > 0
+          ? qty.effectiveShipmentQty * item.PRECO_UNITARIO
           : item.VALOR_LIQUIDO;
       processTotalFobOrigMap.set(
         procRef,
@@ -8511,20 +8596,20 @@ export function buildEstimatedImportTaxesReport(
       modal === 'A' ? 'Aéreo' : modal === 'R' ? 'Rodoviário' : 'Marítimo';
     const isMaritime = modal === 'M';
 
-    // Quantity & FOB Base
+    // Quantity & FOB Base (Prioritize FUP_QUANTIDADE_DI via getItemQtyProfile)
     const isReceivedMigo = isItemOrOrderReceived(item);
-    const effectiveQty =
-      !isReceivedMigo && item.QUANTIDADE_PENDENTE > 0
-        ? item.QUANTIDADE_PENDENTE
-        : item.QUANTIDADE_PEDIDA;
+    const qty = getItemQtyProfile(item);
+    const effectiveQty = procRef
+      ? qty.effectiveShipmentQty
+      : !isReceivedMigo && qty.effectivePendingQty > 0
+        ? qty.effectivePendingQty
+        : qty.effectiveShipmentQty;
 
     const fobOriginal = round2(
-      !isReceivedMigo &&
-        item.QUANTIDADE_PENDENTE > 0 &&
-        item.PRECO_UNITARIO > 0
-        ? item.QUANTIDADE_PENDENTE * item.PRECO_UNITARIO
-        : item.QUANTIDADE_PEDIDA > 0 && !isReceivedMigo && item.QUANTIDADE_PENDENTE > 0
-          ? item.VALOR_LIQUIDO * (item.QUANTIDADE_PENDENTE / item.QUANTIDADE_PEDIDA)
+      effectiveQty > 0 && item.PRECO_UNITARIO > 0
+        ? effectiveQty * item.PRECO_UNITARIO
+        : qty.poOrderedQty > 0 && effectiveQty > 0
+          ? item.VALOR_LIQUIDO * (effectiveQty / qty.poOrderedQty)
           : item.VALOR_LIQUIDO
     );
 
@@ -8736,7 +8821,11 @@ export function buildEstimatedImportTaxesReport(
       taxStatusLabel,
       isReceivedMigo,
       pendingQty: effectiveQty,
-      orderedQty: item.QUANTIDADE_PEDIDA,
+      orderedQty: qty.poOrderedQty,
+      diDeclaredQty: qty.diDeclaredQty,
+      effectiveShipmentQty: qty.effectiveShipmentQty,
+      qtySource: qty.qtySource,
+      overToleranceDelta: qty.overToleranceDelta,
       unit: item.UNIDADE || 'UN',
       currency,
       fobOriginal,

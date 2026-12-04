@@ -5,9 +5,11 @@ import {
   computeAuditReceiptStatus,
   formatAtoConcessorio,
   formatDateBr,
+  getItemQtyProfile,
   normalizeFupRow,
   normalizeNcmList,
   parseExcelDate,
+  resolveEffectiveQuantities,
   sanitizeHydratedFupRows,
   stripLeadingZeros,
 } from './sapParser';
@@ -1832,6 +1834,142 @@ test('Module 7 (buildEstimatedImportTaxesReport & computeCascadingImportTaxes) c
   assert.equal(sheets.cronogramaMensalRows.length, pendingReport.monthlySchedule.length);
   assert.equal(sheets.detalhamentoRows.length, pendingReport.lines.length);
 });
+
+test('28. DI Declared Quantity (FUP_QUANTIDADE_DI) Priority over PO Ordered Quantity (MENGE) & UEBTO Over-Tolerance Handling', () => {
+  // 1. Verify resolveEffectiveQuantities rules:
+  //    a) DI quantity > 0 overrides PO quantity and flags qtySource = "DI"
+  const overTol = resolveEffectiveQuantities({
+    poOrderedQty: 500,
+    diDeclaredQty: 600,
+    receivedNetQty: 0,
+    statusMigo: 'SEM RECEBIMENTO',
+    rawPendingQty: -100, // SAP legacy negative pending discrepancy
+  });
+  assert.equal(overTol.effectiveShipmentQty, 600);
+  assert.equal(overTol.qtySource, 'DI');
+  assert.equal(overTol.effectivePendingQty, 600); // Never negative (-100 prevented)
+  assert.equal(overTol.overToleranceDelta, 100);
+
+  //    b) Partial receipt against DI quantity > PO quantity
+  const partialOverTol = resolveEffectiveQuantities({
+    poOrderedQty: 500,
+    diDeclaredQty: 600,
+    receivedNetQty: 500,
+    statusMigo: 'RECEBIMENTO PARCIAL',
+  });
+  assert.equal(partialOverTol.effectiveShipmentQty, 600);
+  assert.equal(partialOverTol.effectivePendingQty, 100);
+  assert.equal(partialOverTol.overToleranceDelta, 100);
+
+  //    c) Confirmed received via STATUS_MIGO === "RECEBIDO ACIMA DO PEDIDO" -> effectivePendingQty === 0
+  const migoOverReceived = resolveEffectiveQuantities({
+    poOrderedQty: 500,
+    diDeclaredQty: 600,
+    receivedNetQty: 600,
+    statusMigo: 'RECEBIDO ACIMA DO PEDIDO',
+  });
+  assert.equal(migoOverReceived.effectiveShipmentQty, 600);
+  assert.equal(migoOverReceived.effectivePendingQty, 0);
+
+  //    d) Fallback to PO Ordered Quantity when FUP_QUANTIDADE_DI is 0/empty
+  const poFallback = resolveEffectiveQuantities({
+    poOrderedQty: 250,
+    diDeclaredQty: 0,
+    receivedNetQty: 50,
+    statusMigo: 'RECEBIMENTO PARCIAL',
+  });
+  assert.equal(poFallback.effectiveShipmentQty, 250);
+  assert.equal(poFallback.qtySource, 'PO');
+  assert.equal(poFallback.effectivePendingQty, 200);
+  assert.equal(poFallback.overToleranceDelta, 0);
+
+  // 2. Verify normalizeFupRow extracts FUP_QUANTIDADE_DI (or DETALHES_FISCAIS_JSON[].QUANTIDADE_DI)
+  const rowFromFiscalJson = normalizeFupRow(
+    {
+      PEDIDO: '4500999888',
+      ITEM_PEDIDO: '10',
+      MATERIAL: '7001999',
+      DESCRICAO_MATERIAL: 'TUBO FLEXIVEL UEBTO',
+      QUANTIDADE_PEDIDA: 500,
+      QUANTIDADE_RECEBIDA_LIQUIDA: 0,
+      QUANTIDADE_PENDENTE: -100,
+      STATUS_MIGO: 'SEM RECEBIMENTO',
+      ULTIMO_PROCESSO_IMPORTACAO: 'MFX-0099/26',
+      DETALHES_FISCAIS_JSON: JSON.stringify([{ NUM_DI: '26/9999999-1', QUANTIDADE_DI: 600 }]),
+    },
+    99
+  );
+  assert.equal(rowFromFiscalJson.diDeclaredQty, 600);
+  assert.equal(rowFromFiscalJson.FUP_QUANTIDADE_DI, 600);
+  assert.equal(rowFromFiscalJson.effectiveShipmentQty, 600);
+  assert.equal(rowFromFiscalJson.effectivePendingQty, 600);
+  assert.equal(rowFromFiscalJson.qtySource, 'DI');
+  assert.equal(rowFromFiscalJson.overToleranceDelta, 100);
+
+  // 3. Verify MFX-00042/26 in INITIAL_MFX_SEED_DATA (PO 4500001134: QUANTIDADE_PEDIDA=40, FUP_QUANTIDADE_DI=42)
+  const mfx42Item = INITIAL_MFX_SEED_DATA.find(
+    (i) => i.ULTIMO_PROCESSO_IMPORTACAO === 'MFX-00042/26'
+  );
+  assert.ok(mfx42Item);
+  const mfx42Qty = getItemQtyProfile(mfx42Item);
+  assert.equal(mfx42Qty.poOrderedQty, 40);
+  assert.equal(mfx42Qty.diDeclaredQty, 42);
+  assert.equal(mfx42Qty.effectiveShipmentQty, 42);
+  assert.equal(mfx42Qty.effectivePendingQty, 42);
+  assert.equal(mfx42Qty.qtySource, 'DI');
+  assert.equal(mfx42Qty.overToleranceDelta, 2);
+
+  // 4. Verify ShipmentProcessRow (Module 2) aggregates totalEffectiveShipmentQty = 42 and totalOverToleranceDelta = +2
+  const active = filterFupItems(INITIAL_MFX_SEED_DATA, BASE_FILTERS);
+  const processes = buildShipmentProcesses(active, {});
+  const proc42 = processes.find((p) => p.ref === 'MFX-00042/26');
+  assert.ok(proc42);
+  assert.equal(proc42.totalPoOrderedQty, 40);
+  assert.equal(proc42.totalDiDeclaredQty, 42);
+  assert.equal(proc42.totalEffectiveShipmentQty, 42);
+  assert.equal(proc42.totalOverToleranceDelta, 2);
+  assert.equal(proc42.hasDiQtySource, true);
+
+  // 5. Verify Order Status Matrix (Module 3) and Excel Export AOA populate BL:MFX-00042/26 with 42 (not 40)
+  const matrixPending = buildOrderStatusMatrix(active, {}, false, true);
+  let foundMat42 = false;
+  for (const sec of matrixPending.sections) {
+    for (const mat of sec.materials) {
+      if (mat.quantities['BL:MFX-00042/26'] !== undefined) {
+        foundMat42 = true;
+        assert.equal(mat.quantities['BL:MFX-00042/26'], 42);
+        assert.equal(mat.qtySources?.['BL:MFX-00042/26'], 'DI');
+        assert.equal(mat.poOrderedByCol?.['BL:MFX-00042/26'], 40);
+        assert.equal(mat.diDeclaredByCol?.['BL:MFX-00042/26'], 42);
+        assert.equal(mat.overToleranceByCol?.['BL:MFX-00042/26'], 2);
+      }
+    }
+  }
+  assert.ok(foundMat42, 'Matrix must contain BL:MFX-00042/26 with DI quantity 42');
+
+  const aoa = buildOrderStatusMatrixAoa(matrixPending, {});
+  const headerRow = aoa[9];
+  const colIdx = headerRow.findIndex((cell) => String(cell).includes('MFX-00042/26'));
+  assert.ok(colIdx >= 8, 'Export AOA header must include BL MFX-00042/26');
+  const matAoaRow = aoa.find((r) => r[0] === mfx42Item.MATERIAL);
+  assert.ok(matAoaRow);
+  assert.equal(matAoaRow[colIdx], 42);
+
+  // 6. Verify Weekly Delivery Schedule (Module 6) task card for MFX-00042/26 displays 42 UND and hasDiDeclaredQty = true
+  const weekly = buildWeeklyDeliverySchedule(active, processes, {
+    selectedWeekStartIso: '2026-11-30',
+    referenceTodayIso: '2026-12-02',
+    hideReceivedMigo: true,
+  });
+  const card42 = [...weekly.weekCards, ...weekly.overdueBacklogCards].find(
+    (c) => c.processRef === 'MFX-00042/26'
+  );
+  assert.ok(card42);
+  assert.equal(card42.totalIncomingQtyPrimary, 42);
+  assert.equal(card42.hasDiDeclaredQty, true);
+  assert.equal(card42.totalOverToleranceDelta, 2);
+});
+
 
 
 
